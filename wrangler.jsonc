@@ -1,5 +1,6 @@
-// Cloudflare Worker for tts-engine. Deploy with deploy/deploy.sh (builds dist/ first, then smoke-tests the live URL).
-// Notes and sources: deploy/NOTES.md.
+// Cloudflare Worker for tts-engine (workers.dev only). Deploy with deploy/deploy.sh; notes and sources: deploy/NOTES.md.
+// deploy/build.mjs assembles .deploy/ (frontend from dist/, accelerated packs from artifacts/packs/, licence notices,
+// generated _headers) and .deploy/.worker/packs.json (imported by worker/index.js, kept out of the upload by .assetsignore).
 {
   "name": "tts-engine",
   "main": "worker/index.js",
@@ -7,12 +8,11 @@
   "workers_dev": true,
   "preview_urls": false,
   "assets": {
-    "directory": "./dist",
+    "directory": "./.deploy",
     "binding": "ASSETS",
-    // Only shard requests run the Worker (byte ranges, immutable caching). Everything else is served by the asset
-    // layer for free and without the Workers Free daily request limit. Set to false to serve shards as plain assets
-    // (no 206 responses; caching then comes from dist/_headers).
-    "run_worker_first": ["/models/*"],
+    // Only pack requests run the Worker (byte ranges, Content-Length on HEAD, immutable caching). Everything else is
+    // served by the asset layer: free, unmetered, and outside the Workers Free 100,000 requests/day limit.
+    "run_worker_first": ["/packs/*"],
     "not_found_handling": "none",
     "html_handling": "auto-trailing-slash"
   }

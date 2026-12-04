@@ -1,5 +1,24 @@
 {
-  "//": "Deploy settings read by deploy/build.mjs. See deploy/NOTES.md.",
+  "//": "Deploy settings read by deploy/build.mjs, deploy/deploy.sh and deploy/smoke.mjs. See deploy/NOTES.md.",
   "workerName": "tts-engine",
-  "webmcpOriginTrialToken": ""
+  "url": "https://tts-engine.d2m.workers.dev",
+  "//webmcpOriginTrialToken": "Paste the token from https://developer.chrome.com/origin-trials (WebMCP trial, origin = url above). Or set WEBMCP_OT_TOKEN when running deploy.sh. Injected as <meta http-equiv=origin-trial> into every HTML file.",
+  "webmcpOriginTrialToken": "",
+  "//coep": "require-corp or credentialless. Must match docs/isolation-notes.md (build.mjs checks).",
+  "coep": "require-corp",
+  "permissionsPolicy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+  "//withhold": "Paths left out of the public build even if the frontend build contains them (licence audit: deploy/LICENSES.md).",
+  "withhold": [
+    {
+      "path": "vendor/espeak",
+      "reason": "eSpeak NG (GPL-3.0): the exact corresponding source of @echogarden/espeak-ng-emscripten 0.3.5 cannot be identified, so the source offer GPL-3.0 section 6 requires cannot be made. See deploy/LICENSES.md."
+    }
+  ],
+  "smoke": {
+    "//": "Hugging Face files the live page fetches to prove cross-origin model downloads work under the live headers.",
+    "hfFiles": [
+      "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/config.json",
+      "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx"
+    ]
+  }
 }
