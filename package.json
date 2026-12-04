@@ -1,0 +1,13 @@
+{
+  "name": "tts-engine",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun server.mjs",
+    "pack": "bun tools/pack.mjs",
+    "selftest": "bun tools/selftest.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.2"
+  }
+}

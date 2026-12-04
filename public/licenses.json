@@ -1,0 +1,94 @@
+{
+ "version": 1,
+ "updated": "2026-12-04",
+ "summary": "Model files are served from this origin only when their licence allows public redistribution. Each entry says what you may do and what you must keep.",
+ "models": [
+  {
+   "id": "indus-pocket",
+   "name": "Indus Pocket TTS (Inaya)",
+   "redistributed": true,
+   "license": {
+    "spdx": "CC-BY-4.0",
+    "name": "Creative Commons Attribution 4.0 International",
+    "url": "https://creativecommons.org/licenses/by/4.0/"
+   },
+   "attribution": "Indus Pocket TTS by Indus Labs (https://huggingface.co/Indus-Labs/indus-pocket-tts), based on Pocket TTS by Kyutai (https://huggingface.co/kyutai/pocket-tts). ONNX export by Scribe Animator / OHO Tech (https://huggingface.co/sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8). Licensed CC BY 4.0.",
+   "changes": "Re-exported ONNX graphs with a batch axis; WebGPU weight repack; INT8 weight storage; files split into <=24 MiB shards. No new training or voice cloning.",
+   "useTerms": "Kyutai's prohibited-use terms apply (stated by the publisher): no impersonation or voice cloning without consent, no fraud or deceptive calls, no presenting generated audio as real recordings, no unlawful or harmful content.",
+   "notices": [
+    "/licenses/indus-pocket/README.md",
+    "/licenses/indus-pocket/LICENSE.md",
+    "/licenses/indus-pocket/NOTICE.txt",
+    "/licenses/indus-pocket/ATTRIBUTION.md"
+   ],
+   "noEndorsement": true
+  },
+  {
+   "id": "kokoro",
+   "name": "Kokoro 82M",
+   "redistributed": true,
+   "license": {
+    "spdx": "Apache-2.0",
+    "name": "Apache License 2.0",
+    "url": "https://www.apache.org/licenses/LICENSE-2.0"
+   },
+   "attribution": "Kokoro-82M by hexgrad (https://huggingface.co/hexgrad/Kokoro-82M); ONNX export by onnx-community (https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX). Licensed Apache-2.0.",
+   "changes": "Unmodified files, split into <=24 MiB shards.",
+   "notices": [
+    "/licenses/kokoro/NOTICE.md",
+    "/licenses/kokoro/LICENSE"
+   ],
+   "dependsOn": [
+    "espeak-ng"
+   ]
+  },
+  {
+   "id": "supertonic",
+   "name": "Supertonic 3",
+   "redistributed": false,
+   "license": {
+    "spdx": "OpenRAIL-M",
+    "name": "BigScience Open RAIL-M License",
+    "url": "https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE"
+   },
+   "attribution": "Supertonic 3 by Supertone Inc. (https://huggingface.co/Supertone/supertonic-3). Copyright (c) 2026 Supertone Inc. Licensed OpenRAIL-M.",
+   "reason": "OpenRAIL-M allows redistribution only if the distributor binds every user to its use restrictions (Attachment A) in an enforceable agreement and requires compliance (sections 4a and 5). This site has no terms-acceptance step yet, so it does not serve these files.",
+   "toEnable": "Add a terms page that includes Attachment A, make install(\"supertonic\") require an explicit acceptLicense: \"OpenRAIL-M\" from the caller (UI and WebMCP), ship the LICENSE next to the files, then set redistributed: true. Alternatively fetch the unmodified files from huggingface.co/Supertone/supertonic-3 directly.",
+   "useTerms": "If you use it: no unlawful use, no harm to minors, no defamation or harassment, no impersonation without consent, disclose that generated content is machine-generated, no medical advice, no automated decisions that affect legal rights, and the other restrictions in Attachment A.",
+   "notices": [
+    "/licenses/supertonic/LICENSE"
+   ]
+  }
+ ],
+ "thirdParty": [
+  {
+   "id": "espeak-ng",
+   "name": "eSpeak NG (Emscripten build, @echogarden/espeak-ng-emscripten 0.3.5)",
+   "license": {
+    "spdx": "GPL-3.0-or-later",
+    "url": "https://www.gnu.org/licenses/gpl-3.0.html"
+   },
+   "files": [
+    "/vendor/espeak/espeak-ng.js",
+    "/vendor/espeak/espeak-ng.data"
+   ],
+   "licenseText": "/vendor/espeak/COPYING",
+   "source": "/licenses/espeak-ng/SOURCE.md",
+   "usedBy": [
+    "kokoro"
+   ]
+  },
+  {
+   "id": "onnxruntime-web",
+   "name": "ONNX Runtime Web",
+   "license": {
+    "spdx": "MIT",
+    "url": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE"
+   },
+   "files": [
+    "/vendor/ort/"
+   ],
+   "licenseText": "/vendor/ort/LICENSE"
+  }
+ ]
+}

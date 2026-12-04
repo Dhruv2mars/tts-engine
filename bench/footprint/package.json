@@ -1,0 +1,8 @@
+{
+  "name": "tts-engine-footprint",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}

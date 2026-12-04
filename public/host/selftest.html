@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>tts-engine host self-test</title>
+<p id="state">booting</p>
+<script type="module">
+// Minimal page for tools/selftest.mjs: the host and nothing else (no UI, no agent layer).
+import { createHost } from './host.js';
+const q = new URLSearchParams(location.search);
+const host = createHost({
+  idleUnloadMs: q.has('idle') ? Number(q.get('idle')) : 60000,
+  ...(q.get('tiers') ? { tiers: q.get('tiers').split(',') } : {}),
+  ...(q.get('storage') ? { storage: q.get('storage') } : {}),
+});
+window.ttsEngine = host;
+window.__events = [];
+host.on((e) => { if (e.type === 'state') window.__events.push({ at: Math.round(performance.now()), ...e }); });
+// speak() for the harness: metadata plus the first bytes (or all bytes) of the blob, since a Blob cannot cross evaluate().
+window.__speak = async (req, all = false) => {
+  const r = await host.speak(req);
+  const buf = new Uint8Array(await r.blob.arrayBuffer());
+  return { ...r, blob: undefined, head: Array.from(buf.subarray(0, 44)), b64: all ? buf.toBase64() : undefined };
+};
+window.__ready = host.listModels().then((m) => { document.getElementById('state').textContent = 'ready'; return m; });
+</script>

@@ -1,0 +1,17 @@
+.DS_Store
+node_modules/
+dist/
+artifacts/
+.wrangler/
+.research/
+.tmp/
+*.tmp
+.codex/
+bench/**/results.jsonl
+bench/**/.bin/
+bench/**/sandbox/
+bench/**/.dbg.mjs
+deploy/.research/
+deploy/.tmp/
+.engines-copied
+public/vendor/

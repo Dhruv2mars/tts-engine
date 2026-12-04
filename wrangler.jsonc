@@ -1,0 +1,19 @@
+// Cloudflare Worker for tts-engine. Deploy with deploy/deploy.sh (builds dist/ first, then smoke-tests the live URL).
+// Notes and sources: deploy/NOTES.md.
+{
+  "name": "tts-engine",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    // Only shard requests run the Worker (byte ranges, immutable caching). Everything else is served by the asset
+    // layer for free and without the Workers Free daily request limit. Set to false to serve shards as plain assets
+    // (no 206 responses; caching then comes from dist/_headers).
+    "run_worker_first": ["/models/*"],
+    "not_found_handling": "none",
+    "html_handling": "auto-trailing-slash"
+  }
+}

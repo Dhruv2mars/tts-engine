@@ -1,0 +1,5 @@
+{
+  "//": "Deploy settings read by deploy/build.mjs. See deploy/NOTES.md.",
+  "workerName": "tts-engine",
+  "webmcpOriginTrialToken": ""
+}

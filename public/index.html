@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en" data-engine-state="booting">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tts-engine: speech synthesis in your browser</title>
+<meta name="description" content="Text-to-speech models that install and run entirely in the browser. Agents: read /llms.txt.">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="Agent guide (llms.txt)">
+<link rel="alternate" type="text/markdown" href="/agents.md" title="Agent guide (markdown)">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/ui/style.css">
+<script type="module" src="/main.js"></script>
+</head>
+<body>
+<a class="skip" href="#text">Skip to text</a>
+<header>
+  <h1>tts-engine</h1>
+  <p>Text to speech that runs in this tab. Models download once, then work offline. Nothing you type leaves the browser.</p>
+  <p class="agents">Agents: <a href="/llms.txt">/llms.txt</a> · <a href="/agents.md">/agents.md</a> · WebMCP: <span id="webmcp-state">checking</span></p>
+</header>
+<main>
+  <section aria-labelledby="speak-h">
+    <h2 id="speak-h">Speak</h2>
+    <form id="speak-form" class="speak">
+      <div class="row">
+        <label>Model <select id="model" name="model"></select></label>
+        <label>Voice <select id="voice" name="voice"></select></label>
+        <label>Format <select id="format" name="format">
+          <option value="wav">WAV</option><option value="opus">Opus</option><option value="pcm">PCM (raw)</option>
+        </select></label>
+      </div>
+      <label class="text">Text <textarea id="text" name="text" rows="5" maxlength="20000" required>Hello! This voice was generated entirely inside your browser.</textarea></label>
+      <div class="row actions">
+        <button id="speak" type="submit">Speak</button>
+        <span class="hint">Ctrl/⌘ + Enter</span>
+        <output id="status" data-state="booting" role="status" aria-live="polite">Starting…</output>
+      </div>
+      <progress id="progress" hidden></progress>
+    </form>
+    <div id="result" data-state="empty" aria-live="polite">
+      <audio id="player" controls hidden></audio>
+      <p class="meta" id="result-meta"></p>
+      <a id="download" hidden>Download</a>
+    </div>
+  </section>
+  <section aria-labelledby="models-h">
+    <h2 id="models-h">Models</h2>
+    <ul id="models" class="models"></ul>
+  </section>
+  <section aria-labelledby="res-h">
+    <h2 id="res-h">Resources</h2>
+    <dl id="resources" class="resources"></dl>
+  </section>
+  <section aria-labelledby="lic-h">
+    <h2 id="lic-h">Licences and attribution</h2>
+    <ul id="licenses" class="licenses"></ul>
+  </section>
+</main>
+<noscript>This page needs JavaScript: the models run in the browser.</noscript>
+</body>
+</html>
