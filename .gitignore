@@ -15,3 +15,4 @@ deploy/.research/
 deploy/.tmp/
 .engines-copied
 public/vendor/
+.deploy/

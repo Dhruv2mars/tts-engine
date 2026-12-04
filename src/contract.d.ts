@@ -11,14 +11,24 @@ export type Tier =
 
 export interface Voice { id: string; name: string; languages: string[] }
 
+/** A model is named by its Hugging Face repo: "owner/name" or "owner/name@revision". Weights are fetched from
+ *  Hugging Face by the browser; this app does not rehost original model files. */
+export type ModelRef = string;
+
 export interface ModelInfo {
-  id: string;                 // e.g. "indus-pocket"
+  id: ModelRef;               // Hugging Face repo id, e.g. "onnx-community/Kokoro-82M-v1.0-ONNX"
+  source: { repo: string; revision: string; url: string };
+  /** recipe: a curated recipe in this app knows how to run it (and may add accelerated tiers).
+   *  generic: no recipe, but the generic loader can run it on the stock tier.
+   *  unsupported: cannot run; see unsupportedReason. */
+  support: "recipe" | "generic" | "unsupported";
+  unsupportedReason?: string;
   name: string;
   description: string;
   languages: string[];        // BCP 47, e.g. ["en", "hi"]
   voices: Voice[];
   sampleRate: number;
-  license: { name: string; url: string; attribution: string };
+  license: { name: string; url: string; attribution: string }; // from the model card
   tiers: Tier[];              // tiers this model ships, best first
   activeTier: Tier | null;    // tier this browser will use (null if none is supported)
   downloadBytes: number;      // bytes that install() fetches for activeTier
@@ -34,7 +44,7 @@ export interface InstallProgress {
 }
 
 export interface SpeakRequest {
-  model: string;
+  model: ModelRef;
   text: string;
   voice?: string;                    // default: the model's first voice
   format?: 'wav' | 'opus' | 'pcm';   // default 'wav'
@@ -74,8 +84,10 @@ export type HostEvent =
   | { type: 'state'; model: string; state: 'installing' | 'installed' | 'loading' | 'ready' | 'speaking' | 'unloaded' | 'error'; detail?: string };
 
 export interface TtsHost {
-  /** Registry merged with local state. Never downloads model files. */
+  /** Featured recipes plus everything installed locally. Never downloads model files. */
   listModels(): Promise<ModelInfo[]>;
+  /** Look up any Hugging Face repo (metadata only, no weights): can we run it, on which tier, how big, what licence. */
+  resolve(ref: ModelRef): Promise<ModelInfo>;
   /** Download and verify every file for the model's active tier into local storage. Idempotent, resumable. */
   install(modelId: string, onProgress?: (p: InstallProgress) => void): Promise<void>;
   uninstall(modelId: string): Promise<void>;
