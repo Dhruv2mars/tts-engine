@@ -56,16 +56,25 @@ impl Store {
             return Err(format!("{} is not a tts-engine model file", path.display()));
         }
         let hlen = u64::from_le_bytes(map[4..12].try_into().unwrap()) as usize;
-        let header: Value = serde_json::from_slice(&map[12..12 + hlen]).map_err(|e| e.to_string())?;
-        let data = (12 + hlen).div_ceil(64) * 64;
+        let hend = 12usize.checked_add(hlen).filter(|&e| e <= map.len()).ok_or("truncated model header")?;
+        let header: Value = serde_json::from_slice(&map[12..hend]).map_err(|e| e.to_string())?;
+        let data = hend.div_ceil(64) * 64;
+        let avail = map.len().saturating_sub(data);
+        // every tensor must lie inside the file, 64-byte aligned, with nbytes == shape x dtype size,
+        // so the typed slices handed to the kernels are always in bounds and aligned
+        let bad = |k: &str| format!("{}: bad entry for tensor {k}", path.display());
         let mut tensors = BTreeMap::new();
         for (k, v) in header["tensors"].as_object().ok_or("bad header")? {
-            tensors.insert(k.clone(), Meta {
-                dtype: DType::parse(v["dtype"].as_str().unwrap_or(""))?,
-                shape: v["shape"].as_array().unwrap().iter().map(|d| d.as_u64().unwrap() as usize).collect(),
-                offset: v["offset"].as_u64().unwrap() as usize,
-                nbytes: v["nbytes"].as_u64().unwrap() as usize,
-            });
+            let dtype = DType::parse(v["dtype"].as_str().unwrap_or(""))?;
+            let shape: Vec<usize> = v["shape"].as_array().ok_or_else(|| bad(k))?.iter()
+                .map(|d| d.as_u64().map(|x| x as usize)).collect::<Option<_>>().ok_or_else(|| bad(k))?;
+            let offset = v["offset"].as_u64().ok_or_else(|| bad(k))? as usize;
+            let nbytes = v["nbytes"].as_u64().ok_or_else(|| bad(k))? as usize;
+            let want = shape.iter().try_fold(dtype.size(), |a, &d| a.checked_mul(d));
+            if want != Some(nbytes) || offset % 64 != 0 || offset.checked_add(nbytes).is_none_or(|e| e > avail) {
+                return Err(bad(k));
+            }
+            tensors.insert(k.clone(), Meta { dtype, shape, offset, nbytes });
         }
         Ok(Store { map, data, tensors, meta: header["meta"].clone() })
     }

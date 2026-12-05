@@ -192,7 +192,7 @@ fn dev_parity_ar(args: &[String]) -> Res<()> {
     let mut rng = generate::Rng::new(0);
     let sm = generate::Sampling { greedy: true, ..Default::default() };
     let (frames, stats) = generate::generate(&mut m, &pool, &prompt, nf + 5, &sm, &mut rng, |_| true)?;
-    let same = frames.iter().enumerate().take_while(|(j, f)| (0..10).all(|p| f[p] as f64 == cv[p * nf + j])).count();
+    let same = frames.iter().take(nf).enumerate().take_while(|(j, f)| (0..10).all(|p| f[p] as f64 == cv[p * nf + j])).count();
     println!("greedy: {} frames (ref {nf}), identical prefix {same}, finished {}, {:.1} ms/frame", frames.len(), stats.finished, stats.decode_ms / stats.frames.max(1) as f64);
     Ok(())
 }

@@ -113,10 +113,11 @@ pub fn fetch(keep_source: bool, quiet: bool) -> Res<PathBuf> {
     if !quiet {
         eprintln!("converting to {}", model.display());
     }
-    crate::store::convert(&src, &model, true, true)?;
+    // sidecars first: model.tte (renamed into place by convert) appearing marks a complete install
     for f in ["tokenizer.json", "LICENSE", "NOTICE"] {
         std::fs::copy(src.join(f), dir.join(f)).map_err(|e| e.to_string())?;
     }
+    crate::store::convert(&src, &model, true, true)?;
     if !keep_source {
         let _ = std::fs::remove_dir_all(&src);
     }

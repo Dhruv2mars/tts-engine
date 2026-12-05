@@ -90,6 +90,9 @@ pub fn read_wav(bytes: &[u8]) -> Res<(Vec<f32>, u32)> {
         let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
         let body = &bytes[i + 8..(i + 8 + len).min(bytes.len())];
         if id == b"fmt " {
+            if body.len() < 16 {
+                return Err("bad WAV fmt chunk".into());
+            }
             fmt = u16::from_le_bytes([body[0], body[1]]);
             ch = u16::from_le_bytes([body[2], body[3]]);
             rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
@@ -98,8 +101,8 @@ pub fn read_wav(bytes: &[u8]) -> Res<(Vec<f32>, u32)> {
                 fmt = u16::from_le_bytes([body[24], body[25]]);
             }
         } else if id == b"data" {
-            if ch == 0 {
-                return Err("WAV data before fmt".into());
+            if ch == 0 || rate == 0 || !matches!(bits, 8 | 16 | 24 | 32 | 64) {
+                return Err(format!("unsupported or missing WAV format ({ch} channels, {rate} Hz, {bits} bits)"));
             }
             let bps = bits as usize / 8;
             let n = body.len() / (bps * ch as usize);

@@ -139,19 +139,29 @@ struct Voice {
     frames: Vec<Frame>,
 }
 
+/// The file of the saved voice `name`; None when `name` is not a plain voice name (e.g. an audio path).
+fn voice_file(name: &str) -> Option<PathBuf> {
+    (!name.is_empty() && !name.contains(['/', '\\', '.'])).then(|| voices_dir().join(format!("{name}.json")))
+}
+
 fn load_saved_voice(name: &str) -> Res<Option<Voice>> {
-    let p = voices_dir().join(format!("{name}.json"));
-    if !p.exists() {
+    let Some(p) = voice_file(name).filter(|p| p.exists()) else {
         return Ok(None);
-    }
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let frames = v["frames"].as_array().ok_or("bad voice file")?.iter().map(|f| {
-        let a = f.as_array().unwrap();
+    };
+    let bad = || format!("{}: corrupt voice file", p.display());
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).map_err(|e| e.to_string())?).map_err(|_| bad())?;
+    let text = v["text"].as_str().filter(|t| !t.trim().is_empty()).ok_or_else(bad)?.to_string();
+    // 10 codes per frame: semantic < 4096, residual < 1024
+    let frames = v["frames"].as_array().ok_or_else(bad)?.iter().map(|f| {
+        let a = f.as_array().filter(|a| a.len() == 10)?;
         let mut fr = [0u16; 10];
-        for i in 0..10 { fr[i] = a[i].as_u64().unwrap() as u16; }
-        fr
-    }).collect();
-    Ok(Some(Voice { text: v["text"].as_str().unwrap_or("").to_string(), frames }))
+        for i in 0..10 {
+            let c = a[i].as_u64().filter(|&c| c < if i == 0 { 4096 } else { 1024 })?;
+            fr[i] = c as u16;
+        }
+        Some(fr)
+    }).collect::<Option<Vec<Frame>>>().ok_or_else(bad)?;
+    Ok(Some(Voice { text, frames }))
 }
 
 fn encode_voice(codec: &Codec, pool: &Pool, audio: &Path, text: &str) -> Res<Voice> {
@@ -175,22 +185,22 @@ pub fn voice_cmd(args: &[String]) -> Res<()> {
         }
         "rm" => {
             let n = args.get(1).ok_or("voice rm NAME")?;
-            std::fs::remove_file(voices_dir().join(format!("{n}.json"))).map_err(|e| format!("{n}: {e}"))?;
+            let p = voice_file(n).ok_or_else(|| format!("{n}: not a voice name"))?;
+            std::fs::remove_file(p).map_err(|e| format!("{n}: {e}"))?;
             println!("{}", serde_json::json!({"ok": true, "removed": n}));
             Ok(())
         }
         "add" => {
             let o = parse(&args[1..])?;
             let (name, audio) = match o.text.as_slice() { [n, a] => (n.clone(), PathBuf::from(a)), _ => return Err("voice add NAME AUDIO --text TRANSCRIPT".into()) };
-            if name.is_empty() || name.contains(['/', '\\', '.']) { return Err("voice names may not contain / \\ or .".into()); }
-            let text = o.voice_text.clone().or(o.text_flag.clone()).ok_or("voice add needs --text with the exact transcript of the recording")?;
+            let path = voice_file(&name).ok_or("voice names may not contain / \\ or .")?;
+            let text = o.voice_text.clone().or(o.text_flag.clone()).filter(|t| !t.trim().is_empty()).ok_or("voice add needs --text with the exact transcript of the recording")?;
             let dir = model_dir()?;
             let store = Store::open(&dir.join("model.tte"))?;
             let pool = Pool::new(threads(o.threads));
             let codec = Codec::load(&store)?;
             let v = encode_voice(&codec, &pool, &audio, &text)?;
             std::fs::create_dir_all(voices_dir()).map_err(|e| e.to_string())?;
-            let path = voices_dir().join(format!("{name}.json"));
             let frames: Vec<Vec<u16>> = v.frames.iter().map(|f| f.to_vec()).collect();
             std::fs::write(&path, serde_json::json!({"text": v.text, "frames": frames}).to_string()).map_err(|e| e.to_string())?;
             println!("{}", serde_json::json!({"ok": true, "voice": name, "seconds": v.frames.len() as f64 * 2048.0 / 44100.0, "path": path}));
@@ -351,7 +361,8 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
             let mut dec = codec_ref.decoder();
             let mut st = CodecOut { sink, codec_ms: 0.0, first_audio_ms: None };
             while let Ok(mut batch) = rx.recv() {
-                while let Ok(more) = rx.try_recv() { batch.extend(more); }
+                // catch up on a backlog in one larger (more efficient) batch, bounded to ~3 s of audio
+                while batch.len() < 64 { match rx.try_recv() { Ok(more) => batch.extend(more), Err(_) => break } }
                 let tc = Instant::now();
                 let pcm = dec.push(codec_ref, &pool_c, &batch);
                 st.codec_ms += tc.elapsed().as_secs_f64() * 1e3;
@@ -436,7 +447,7 @@ pub fn bench_cmd(args: &[String]) -> Res<()> {
     o.seed = Some(o.seed.unwrap_or(42));
     o.quiet = true;
     let text = "The quick brown fox jumps over the lazy dog. It was a bright, cold day in April, and the clocks were striking thirteen.";
-    let out = std::env::temp_dir().join(format!("tts-engine-bench-{}.wav", std::process::id()));
+    let out = crate::fetch::home().join(format!("bench-{}.wav", std::process::id()));
     let r = run_speak(&o, text, Some(&out));
     let _ = std::fs::remove_file(&out);
     let r = r?;
