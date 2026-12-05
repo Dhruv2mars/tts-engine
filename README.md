@@ -77,7 +77,9 @@ Reference: the official PyTorch implementation (transformers 4.57.3, torch 2.8.0
 |---|---|
 | teacher-forced semantic logits, 149 frames | max abs diff 8e-4, argmax 149/149, KL ~1e-10 |
 | teacher-forced codebook logits, 1,341 decisions | max abs diff 9e-4, argmax 1341/1341 |
-| greedy decoding from the same prompt | 149/149 frames identical to PyTorch |
+| greedy decoding from the same prompt | 149/149 frames identical to PyTorch (60/60 with a cloned-voice prompt) |
+| prompts (plain and cloned-voice) | token-for-token identical to the release processor |
+| x86 AVX2 kernels (static musl build under `qemu-x86_64 -cpu max`) | same logits (max diff 6.6e-4), greedy 149/149 identical |
 | codec decode of those codes | 116.6 dB SNR vs PyTorch; streaming == one-shot |
 | codec encode (voice cloning) | 1490/1490 codes identical |
 | whisper-small round trip | English (plain, cloned voice, 35 s two-chunk story), French and Hindi transcribe correctly |

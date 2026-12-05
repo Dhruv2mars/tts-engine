@@ -91,6 +91,7 @@ fn run() -> Res<()> {
         }
         "dev-parity-ar" => dev_parity_ar(&args[1..]),
         "dev-bench" => dev_bench(&args[1..]),
+        "dev-prompt" => dev_prompt(&args[1..]),
         "dev-parity-codec" => codec::dev_parity(&args[1..]),
         "speak" | "say" => cli::speak_cmd(&args[1..]),
         "voice" => cli::voice_cmd(&args[1..]),
@@ -138,7 +139,7 @@ fn dev_parity_ar(args: &[String]) -> Res<()> {
     let (cs, cv) = ref_tensor(&st, "codes");
     let nf = cs[1];
     let (_, sl) = ref_tensor(&st, "sem_logits");
-    let (_, fl) = ref_tensor(&st, "fast_logits");
+    let fl = if st.tensors.contains_key("fast_logits") { ref_tensor(&st, "fast_logits").1 } else { Vec::new() };
     m.reset(t + nf + 1);
     let mut logits = vec![0f32; model::SEM_N + 1];
     let mut fast_in = vec![0f32; model::DIM];
@@ -165,6 +166,7 @@ fn dev_parity_ar(args: &[String]) -> Res<()> {
             m.fast_embed(code(p - 1) as usize, &mut emb);
             m.fast_step(&pool, &emb, p, Some(&mut cbl));
             dump_fast.extend_from_slice(&cbl);
+            if fl.is_empty() { continue; }
             let rf = &fl[(step * 9 + p - 1) * 4096..(step * 9 + p) * 4096];
             let ours: Vec<f64> = cbl.iter().map(|&v| v as f64).collect();
             fast_max = fast_max.max(rf.iter().zip(&ours).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max));
@@ -192,5 +194,27 @@ fn dev_parity_ar(args: &[String]) -> Res<()> {
     let (frames, stats) = generate::generate(&mut m, &pool, &prompt, nf + 5, &sm, &mut rng, |_| true)?;
     let same = frames.iter().enumerate().take_while(|(j, f)| (0..10).all(|p| f[p] as f64 == cv[p * nf + j])).count();
     println!("greedy: {} frames (ref {nf}), identical prefix {same}, finished {}, {:.1} ms/frame", frames.len(), stats.finished, stats.decode_ms / stats.frames.max(1) as f64);
+    Ok(())
+}
+
+/// Checks that our prompt builder reproduces the release processor's prompts exactly.
+fn dev_prompt(args: &[String]) -> Res<()> {
+    let tok = generate::Text::load(Path::new(args.first().ok_or("dev-prompt <tokenizer.json> <ref_dir>")?))?;
+    let dir = Path::new(args.get(1).ok_or("missing ref dir")?);
+    let cols = |st: &store::SafeTensors| -> Vec<model::Column> {
+        let (ps, pv) = ref_tensor(st, "prompt");
+        let t = ps[1];
+        (0..t).map(|j| { let mut c = [0u32; 11]; for r in 0..11 { c[r] = pv[r * t + j] as u32; } c }).collect()
+    };
+    let text = "The quick brown fox jumps over the lazy dog. It was a bright, cold day in April.";
+    let g = store::SafeTensors::open(&dir.join("greedy.safetensors"))?;
+    let ours = tok.prompt(text, None)?;
+    println!("plain prompt: {} positions, identical {}", ours.len(), ours == cols(&g));
+    let e = store::SafeTensors::open(&dir.join("encode.safetensors"))?;
+    let (cs, cv) = ref_tensor(&e, "codes");
+    let frames: Vec<generate::Frame> = (0..cs[1]).map(|j| { let mut f = [0u16; 10]; for p in 0..10 { f[p] = cv[p * cs[1] + j] as u16; } f }).collect();
+    let c = store::SafeTensors::open(&dir.join("clone.safetensors"))?;
+    let ours = tok.prompt("Hello there, this is a second sentence.", Some((text, &frames)))?;
+    println!("voice prompt: {} positions, identical {}", ours.len(), ours == cols(&c));
     Ok(())
 }

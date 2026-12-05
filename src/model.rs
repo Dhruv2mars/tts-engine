@@ -335,12 +335,12 @@ impl<'a> Model<'a> {
         let mut att = vec![0f32; t_len * DIM];
         let mut g = vec![0f32; t_len * 2 * FFN];
         // dst[T x rows(out)] (+)= src[T x cols] * W[rows x cols]^T, split over output rows
+        // weights are widened to f32 one L2-sized tile at a time, so they cross DRAM once, as bf16
         fn proj(pool: &Pool, w: &Mat, cols: usize, rows: usize, src: &[f32], t_len: usize, dst: &mut [f32], dst_stride: usize, dst_off: usize, acc: bool) {
             let d = SyncPtr(dst.as_mut_ptr());
-            pool.run(|t, n| {
-                let r = split(rows, t, n, 16);
-                if r.is_empty() { return; }
-                let mut wf = Vec::new();
+            let tile = (65536 / cols).clamp(16, 128) / 16 * 16;
+            pool.run_rows(rows, tile, |r| {
+                let mut wf = Vec::with_capacity(r.len() * cols);
                 w.rows_f32(cols, r.clone(), &mut wf);
                 unsafe {
                     k::sgemm(t_len, r.len(), cols,
@@ -408,10 +408,8 @@ impl<'a> Model<'a> {
                 let d = SyncPtr(x.as_mut_ptr());
                 let w2 = &l.w2;
                 let g = &g;
-                pool.run(|t, n| {
-                    let r = split(DIM, t, n, 16);
-                    if r.is_empty() { return; }
-                    let mut wf = Vec::new();
+                pool.run_rows(DIM, 16, |r| {
+                    let mut wf = Vec::with_capacity(r.len() * FFN);
                     w2.rows_f32(FFN, r.clone(), &mut wf);
                     unsafe {
                         k::sgemm(t_len, r.len(), FFN, d.ptr().add(r.start), DIM as isize, 1, true,

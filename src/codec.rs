@@ -1541,7 +1541,9 @@ pub fn dev_parity(args: &[String]) -> Res<()> {
     let mut times = Vec::new();
     let mut wav = Vec::new();
     let mut mem = 0;
-    for _ in 0..3 {
+    // TTE_QUICK=1: one pass of each check (for slow emulated runs)
+    let quick = std::env::var_os("TTE_QUICK").is_some();
+    for _ in 0..if quick { 1 } else { 3 } {
         let t = std::time::Instant::now();
         let mut d = codec.decoder();
         wav = d.push(&codec, &pool, &frames);
@@ -1557,8 +1559,8 @@ pub fn dev_parity(args: &[String]) -> Res<()> {
     let sig: f64 = wref.iter().map(|v| (*v as f64).powi(2)).sum();
     let err: f64 = wav.iter().zip(&wref).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum();
     println!("decode: {} frames ({:.2} s audio), max|diff| {md:.3e}, SNR {:.1} dB vs PyTorch", frames.len(), secs, 10.0 * (sig / err.max(1e-300)).log10());
-    println!("decode one-shot: cold {:.0} ms/audio-s, warm {:.0} / {:.0} ms/audio-s", times[0], times[1], times[2]);
-    for chunk in [1usize, 7, 16] {
+    println!("decode one-shot ms/audio-s: {:?}", times.iter().map(|t| t.round()).collect::<Vec<_>>());
+    for chunk in if quick { vec![7usize] } else { vec![1usize, 7, 16] } {
         let t = std::time::Instant::now();
         let mut d = codec.decoder();
         let mut s = Vec::with_capacity(wav.len());
@@ -1576,7 +1578,7 @@ pub fn dev_parity(args: &[String]) -> Res<()> {
     let esecs = audio.len() as f64 / SAMPLE_RATE as f64;
     let mut etimes = Vec::new();
     let mut codes = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..if quick { 1 } else { 2 } {
         let t = std::time::Instant::now();
         codes = codec.encode(&pool, &audio)?;
         etimes.push(t.elapsed().as_secs_f64() * 1e3 / esecs);
@@ -1597,7 +1599,7 @@ pub fn dev_parity(args: &[String]) -> Res<()> {
         "encode: {} frames, codes agree {}/{} ({:.2}%), per codebook {:?}, first differing frame {:?}",
         codes.len(), total, codes.len() * 10, total as f64 * 100.0 / (codes.len() * 10) as f64, per, first_diff
     );
-    println!("encode: cold {:.0} ms/audio-s, warm {:.0} ms/audio-s", etimes[0], etimes[1]);
+    println!("encode ms/audio-s: {:?}", etimes.iter().map(|t| t.round()).collect::<Vec<_>>());
     Ok(())
 }
 
