@@ -350,7 +350,7 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
     const STREAM: usize = 8;
 
     // the codec runs on its own thread group, overlapping generation (or inline when codec_threads == 0)
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<Frame>>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Frame>>(16); // backpressure when the codec falls behind
     let codec_ref = &codec;
     let out: CodecOut = std::thread::scope(|s| -> Res<CodecOut> {
         let mut sink_slot = Some(sink);
@@ -434,11 +434,14 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
     let audio_s = samples as f64 / 44100.0;
     let wall = t_start.elapsed().as_secs_f64();
     let summary = format!(
-        "{{\"ok\":true,\"path\":{},\"audio_seconds\":{:.3},\"seconds\":{:.3},\"rtf\":{:.3},\"first_audio_ms\":{:.0},\"generate_ms\":{:.0},\"codec_ms\":{:.0},\"frames\":{},\"chunks\":{},\"unfinished_chunks\":{},\"seed\":{},\"precision\":\"{}\",\"threads\":{},\"codec_threads\":{},\"sample_rate\":44100,\"peak_rss_mb\":{:.0}}}",
-        json_escape(&if to_stdout { "-".to_string() } else { out_path.display().to_string() }),
+        "{{\"ok\":{},\"path\":{},\"audio_seconds\":{:.3},\"seconds\":{:.3},\"rtf\":{:.3},\"first_audio_ms\":{:.0},\"generate_ms\":{:.0},\"codec_ms\":{:.0},\"frames\":{},\"chunks\":{},\"unfinished_chunks\":{},\"seed\":{},\"precision\":\"{}\",\"threads\":{},\"codec_threads\":{},\"sample_rate\":44100,\"peak_rss_mb\":{:.0}}}",
+        unfinished == 0, json_escape(&if to_stdout { "-".to_string() } else { out_path.display().to_string() }),
         audio_s, wall, wall / audio_s.max(1e-9), first_audio_ms.unwrap_or(wall * 1e3), gen_ms, codec_ms, total_frames, pieces.len(), unfinished, seed,
         if o.fast { "fast" } else { "exact" }, total, codec_threads, peak_rss_mb());
     if to_stdout { eprintln!("{summary}"); } else { println!("{summary}"); let _ = std::io::stdout().flush(); }
+    if unfinished > 0 {
+        return Err(format!("{unfinished} chunk(s) reached the length or context limit before the model finished; the audio was written but may be cut short (try a lower --max-chars)"));
+    }
     Ok(SpeakResult { audio_s, wall_s: wall })
 }
 

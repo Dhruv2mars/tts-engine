@@ -134,14 +134,16 @@ pub fn read_wav(bytes: &[u8]) -> Res<(Vec<f32>, u32)> {
 /// Loads any audio file as 44.1 kHz mono: WAV natively, anything else via ffmpeg if available.
 pub fn load_audio(path: &std::path::Path) -> Res<Vec<f32>> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (pcm, rate) = match read_wav(&bytes) {
-        Ok(v) => v,
-        Err(_) => {
+    // exotic rates (e.g. 48001 Hz) would need a huge polyphase table here; ffmpeg resamples those
+    let native = read_wav(&bytes).ok().filter(|&(_, r)| { let g = gcd(r, 44100); r / g <= 1000 && 44100 / g <= 1000 });
+    let (pcm, rate) = match native {
+        Some(v) => v,
+        None => {
             let out = std::process::Command::new("ffmpeg")
                 .args(["-v", "error", "-i"]).arg(path)
                 .args(["-ac", "1", "-ar", "44100", "-f", "f32le", "-"])
                 .output()
-                .map_err(|_| format!("{}: not a WAV file, and ffmpeg is not installed to convert it", path.display()))?;
+                .map_err(|_| format!("{}: not a WAV file this tool reads, and ffmpeg is not installed to convert it", path.display()))?;
             if !out.status.success() {
                 return Err(format!("ffmpeg could not read {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim()));
             }
