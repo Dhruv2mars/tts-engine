@@ -1,147 +1,109 @@
 # tts-engine
 
-Text-to-speech that runs entirely in the browser. A model is a Hugging Face repo id (`owner/name` or
-`owner/name@revision`): the browser downloads the original files straight from Hugging Face into OPFS, verifies them
-against the Hub's hashes, and runs them on WebGPU or WASM. Nothing is inferred on a server, and this app never rehosts
-original model files; it serves only code, recipes and accelerated packs (derived files, each shard <= 24 MiB).
+A command-line text-to-speech engine for [Edge0/Audio8-TTS-Realistic-Air](https://huggingface.co/Edge0/Audio8-TTS-Realistic-Air)
+(0.6B DualAR model + 44.1 kHz neural codec, 23 languages, zero-shot voice cloning, Apache-2.0), written in Rust for
+CPU-only Linux and macOS machines. No Python, PyTorch, ONNX Runtime or GPU.
 
-The page exposes `window.ttsEngine` (`TtsHost`, see `src/contract.d.ts`), created by `createHost()` in
-`public/host/host.js`, and `window.ttsEngineTools` (the agent tools in `src/agent/tools.ts`; `/?ui=0` skips the UI).
-`/llms.txt` and `/agents.md` are generated from those tools by the build (`vite.config.ts`), never committed.
+- **Quality:** the release's own numerics. Default `--precision exact` keeps the bf16 weights and computes in f32,
+  like the official PyTorch code on CPU: teacher-forced logits match it to < 1e-3, greedy decoding reproduces its codes
+  frame for frame, and the codec reproduces its waveform at 116 dB SNR. Output is 44.1 kHz WAV (16/24-bit PCM or float).
+- **Speed:** own SIMD kernels (NEON, AVX2+FMA; AVX-512 GEMM for the codec), a thread pool built for batch-1 decoding,
+  only the 4,097 sampleable logits instead of the 155,776-token vocabulary, and the audio codec running on its own
+  threads while the next frames are generated. Audio streams out as it is made.
+- **Memory:** one memory-mapped model file; only the weights a run needs are paged in (~1.5 GB peak RSS vs 4.0 GB for
+  PyTorch); the decoder streams with bounded state regardless of length.
 
-## For agents with a shell or an MCP client
+## Install
 
-Coding agents (Claude Code, Codex, ...) usually have no browser of their own, so `cli/tts-engine.mjs` bridges the gap: it
-starts a local headless Chromium-family browser (Helium, Chrome, Chromium, Edge or Brave; `--browser` /
-`TTS_ENGINE_BROWSER` to choose), opens the site in it and calls `window.ttsEngineTools` over the DevTools protocol. The
-model still runs in that browser on the agent's machine. One file, no dependencies, Bun or Node 22+; the site serves it
-as `/cli.mjs` and as an npm tarball `/cli.tgz` (built by `deploy/build.mjs`).
+    cargo build --release                # stable Rust (built with 1.93); binary: target/release/tts-engine
+    ./target/release/tts-engine fetch    # downloads 2.6 GB from Hugging Face (pinned revision, sha256-checked),
+                                         # converts it to ~/.cache/tts-engine/audio8-realistic-air/model.tte (2.9 GB)
 
-    curl -fsSL https://tts-engine.d2m.workers.dev/cli.mjs -o tts-engine.mjs
-    bun tts-engine.mjs speak --model onnx-community/Kokoro-82M-v1.0-ONNX --text "Hello." --seed 7 -o hello.wav
-    # -> {"ok":true,"path":".../hello.wav","sha256":"...","durationMs":...,"tier":"...","timings":{...},"bridge":{...}}
-    bun tts-engine.mjs list | resolve <repo> | install <repo> | resources | tools | call <tool> '<json>' | status | stop
-    npx -y https://tts-engine.d2m.workers.dev/cli.tgz speak ...        # without downloading the file first
-    bunx --package https://tts-engine.d2m.workers.dev/cli.tgz tts-engine speak ...
+Portable Linux binaries from macOS or Linux (`cargo install cargo-zigbuild`, needs zig):
 
-A model whose licence restricts use (Supertonic 3, OpenRAIL-M) needs `--accept-license` (tools: `accept_license: true`)
-for its first download; without it the call fails with `license_required` and a summary of the restrictions. The answer
-is remembered in the browser profile, shared with the page's own licence panel. Ctrl-C or `--timeout` cancels the call in
-the page; a cancelled download resumes on the next call. Many calls belong here (one warm page).
+    cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17   # any glibc >= 2.17 (recommended)
+    cargo zigbuild --release --target x86_64-unknown-linux-musl       # fully static
 
-MCP (stdio): `tts-engine mcp` serves the site's tools, read from `ttsEngineTools.list()` at startup; `speak` writes the
-file and returns its path, plus an audio content block when it is 1 MB or less.
+Model files live in `$TTS_ENGINE_HOME` (default `$XDG_CACHE_HOME/tts-engine` or `~/.cache/tts-engine`). `fetch` needs
+~5.5 GB free while converting and deletes the downloads afterwards (`--keep-source` keeps them).
 
-    claude mcp add tts-engine -- npx -y https://tts-engine.d2m.workers.dev/cli.tgz mcp
-    codex mcp add tts-engine -- npx -y https://tts-engine.d2m.workers.dev/cli.tgz mcp
+## Use
 
-or in `~/.codex/config.toml`:
+    tts-engine speak "Hello there." -o hello.wav
+    tts-engine speak -f chapter.txt -o chapter.wav          # long text: split at sentences, one consistent voice
+    echo "Streaming to a player." | tts-engine speak -o - | ffplay -nodisp -autoexit -
+    tts-engine voice add anna anna.wav --text "Exact transcript of anna.wav."
+    tts-engine speak "Now in Anna's voice." --voice anna -o anna-says.wav
+    tts-engine speak "Bonjour !" --voice ref.mp3 --voice-text "Transcript." -o out.wav   # one-off reference (ffmpeg for non-WAV)
 
-    [mcp_servers.tts-engine]
-    command = "npx"
-    args = ["-y", "https://tts-engine.d2m.workers.dev/cli.tgz", "mcp"]
-    startup_timeout_sec = 60
+Each run prints one JSON line, e.g.
+`{"ok":true,"path":"hello.wav","audio_seconds":8.5,"seconds":11.9,"rtf":1.40,"first_audio_ms":1142,...,"peak_rss_mb":1569}`
+(on stderr when the audio goes to stdout). Errors exit non-zero with `tts-engine: <reason>`.
 
-The browser profile (models cached in OPFS) is `~/.cache/tts-engine/profile` (`$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on
-Windows; `--home` to move it). The browser stays up in the background and exits after 5 idle minutes (`--idle`), so
-repeated calls are warm; the MCP server holds it for its session; `--no-daemon` closes it after each call and
-`tts-engine stop` closes it now. `--no-gpu` forces the CPU tier (separate profile, `profile-nogpu`). `--url` points it
-at another deployment or a local server. Test: `bun cli/test.mjs [baseUrl]` (headless Helium; without a URL it builds
-and serves the current tree).
-
-## Quick start
-
-    bun install
-    bun run vendor          # bun tools/vendor.mjs: ONNX Runtime, eSpeak NG, Transformers.js -> public/vendor/
-    bun tools/pack.mjs      # recipe index -> public/recipes/index.json, Hub lock; with --models=<dir> (or PACK_MODELS)
-                            # also rebuilds the accelerated packs -> artifacts/packs/ (git-ignored) from their sources
-    bun server.mjs          # dev server (COOP/COEP), until the Vite dev server replaces it
-    bun tools/selftest.mjs  # headless Helium: every recipe on every tier, two generic repos, WebGPU on and off
-    bun run build           # Vite: the app + public/ + generated /llms.txt, /agents.md -> dist/
-    bun bench/agent-e2e/run.mjs   # agent e2e (UI SDK bridge, JS API) on the built site, GPU on and off
-
-## How a repo becomes runnable
-
-`resolve(ref)` reads metadata only (Hub API: files, sizes, sha256, licence; never weights) and answers one of:
-
-| support | when | tiers |
+| option | default | |
 |---|---|---|
-| `recipe` | `public/recipes/<name>.json` matches the repo id | as listed: `gpu` (our WebGPU runtime), `stock` (unmodified onnxruntime-web) |
-| `generic` | no recipe, and Transformers.js runs the architecture (vits / MMS-TTS, supertonic) from ONNX files | `stock` |
-| `unsupported` | gated repo, no ONNX files, unknown architecture, SpeechT5 (Transformers.js 4.3.2 cannot generate with it), music model | none; `unsupportedReason` says what to do |
+| `--precision exact\|fast` | exact | `fast`: int8 weights (per-64 scales), ~2x faster generation; its deviation from f32 is the size of the official bf16 GPU inference's own (see Quality) |
+| `--temperature`, `--top-p`, `--top-k` | 0.7, 0.9, 50 | the release's `generation_config.json`; repetition-aware sampling as in the release |
+| `--seed N` | random | same seed + same text + same settings = same audio |
+| `--greedy` | off | argmax decoding (deterministic, less natural) |
+| `--bits 16\|24\|32` | 16 | WAV sample format; 32 = float |
+| `--max-chars N` | 300 | longest chunk of text per generation |
+| `--threads N`, `--codec-threads N` | all, half | the codec's share decodes audio while the rest generates; 0 = take turns |
 
-A repo (or revision) that does not exist, or is private, rejects with an error whose `code` is `unknown_model`.
+`tts-engine info` prints paths, the CPU kernel in use and the thread count; `tts-engine bench` times a fixed text.
 
-The active tier is the first one in the recipe the browser supports: WebGPU adapter + device -> `gpu`; else `stock`
-(on WASM threads when the page is cross-origin isolated). If a pack is unreachable, install falls back to the next tier and says so (state event
-detail and `ModelInfo.tierNote`).
+Languages (from the model card): Chinese, Cantonese, English, Japanese, Korean, German, French, Spanish, Italian,
+Russian, Portuguese, Dutch, Polish, Arabic, Finnish, Hindi, Indonesian, Malay, Norwegian, Swedish, Thai, Turkish,
+Vietnamese. Quality varies by language; see the model card's evaluation.
 
-Installed models are pinned to the commit sha they were installed at. A ref without a revision uses the recipe's tested
-revision (recipes) or the repo's current commit (generic).
+## How it works
 
-## Adding a model
-
-**Nothing to do** if the repo is an ONNX export Transformers.js can run (`config.json` `model_type` vits or supertonic,
-with `onnx/model*.onnx` etc.): `resolve('owner/name')` reports `generic` and it installs and speaks.
-
-**A recipe + an adapter** for anything else (or to add accelerated tiers):
-
-1. `public/recipes/<name>.json`:
-
-   ```json
-   {
-    "recipe": 1, "name": "my-model", "repo": "owner/name", "revision": "<full commit sha you tested>",
-    "title": "My Model", "description": "...", "frontend": "how text becomes model input",
-    "languages": ["en"], "voices": [{ "id": "a", "name": "A", "languages": ["en"] }], "sampleRate": 24000,
-    "attribution": "extra licence/attribution text, appended to the model card's",
-    "adapter": "engine/adapters/my-model.js",
-    "tiers": [
-     { "tier": "stock", "requires": {}, "hf": ["onnx/model.onnx", "tokenizer.json"], "runtime": ["ort"] }
-    ]
-   }
-   ```
-
-   `hf` lists the repo files the tier reads (repo paths). `runtime` names vendored groups (`ort`, `espeak`,
-   `transformers`). `requires` may say `{ "webgpu": true, "webgpuFeatures": [...] }` or `{ "crossOriginIsolated": true }`.
-   A tier may add `"pack": "<pack name>"` for derived files (below).
-2. `public/engine/adapters/<name>.js` exporting `load(ctx)`; `ctx.files.bytes(path)` / `ctx.files.chunks(path)` read the
-   installed files by their repo path. Return `{ sampleRate, speak({ text, voice, seed }) -> { audio: Float32Array, sampleRate },
-   unload() }` (see the header of `public/engine/host-worker.js`). Same seed and text must give the same audio.
-3. `bun tools/pack.mjs`: pins the Hub metadata of `revision` into the recipe (`lock`: sizes, sha256, licence) so the
-   default revision resolves without a Hub call and works offline, and adds the recipe to `public/recipes/index.json`.
-4. `bun tools/selftest.mjs --only=<case>` after adding a case to its `CASES` list.
-
-**Accelerated packs.** Derived files (re-exported graphs, repacked weights) are built by `tools/pack.mjs` into
-`artifacts/packs/<pack-id>/<sha256>` (content-addressed shards <= 24 MiB; pack-id = name + hash of its shard list) and
-described in the recipe's `packs` section. The pack base URL is `packBase` in `public/recipes/index.json` (one place;
-`createHost({ packBaseUrl })` overrides it). `stock` never uses packs. A pack records the repo revision it was built from;
-other revisions do not get its tiers.
-
-## Storage and memory
-
-- Files stream from the network into OPFS in a worker (`public/host/install-worker.js`), hashed as they arrive (sha256
-  for LFS files and pack shards, git blob id for small files); an interrupted download resumes with an HTTP range.
-  Blobs are content-addressed, so files shared by tiers or models are stored once. OPFS only: a browser without OPFS
-  (or without its sync access handles in workers) gets a clear error.
-- One worker per loaded model; `unload()` destroys GPU devices and terminates the worker (WASM heaps go with it).
-  A model is released `releaseAfterMs` (default 5 s; per model with `SpeakRequest.releaseAfterMs`) after its last request;
-  the next `speak()` reloads it (gpu tier ~0.2 s, reported in `timings.loadMs` with `timings.reload`).
-- `resources()`: GPU bytes (every buffer the worker created), WASM heaps, JS heap, storage per model, in milliseconds;
-  `resources({ detail: 'full' })` adds `measureUserAgentSpecificMemory` (seconds).
-- `install(ref, { signal, onProgress })` is cancellable: the download stops once every caller waiting for it has aborted
-  (`speak({ signal })` cancels a download it started), and the next install resumes from the partial files.
-
-## Layout
-
-| path | what |
+| stage | what runs |
 |---|---|
-| `public/host/` | host (`host.js`), Hub client (`hf.js`), store, install worker, sha256 |
-| `public/engine/host-worker.js`, `adapters/` | per-model worker and recipe adapters |
-| `public/engine/generic/` | generic loader: planner (`plan.js`), Transformers.js adapter, ONNX seeding |
-| `public/recipes/` | recipes and the generated index |
-| `src/` | page entry (`boot.ts`), agent tools and generated docs (`agent/`), UI (`ui/`), `contract.d.ts` |
-| `cli/` | agent bridge CLI / MCP server and its test |
-| `bench/agent-e2e/` | agent end-to-end test (`run.mjs`) and idle page footprint (`heap.mjs`) |
-| `deploy/` | Cloudflare Worker build, deploy, smoke test (`deploy/NOTES.md`) |
-| `tools/` | `vendor.mjs`, `pack.mjs`, `selftest.mjs`, `espeak/` (eSpeak NG build and GPL source) |
-| `docs/isolation-notes.md` | COOP/COEP and Hugging Face CORS findings, headers the app needs |
+| text | the release tokenizer (Qwen2 BPE) and its chat-style prompt, with an optional reference voice (codec codes + exact transcript) |
+| slow AR | 24-layer transformer (896 wide, GQA 14/2) over the prompt (batched, gemm) then one position per audio frame (matvec, weights streamed once per frame) |
+| sampling | semantic logits restricted to the 4,096 semantic tokens + EOS (only those rows are computed), legacy top-k/top-p, temperature, repetition-aware resampling |
+| fast AR | 4-layer transformer, 10 positions per frame, predicts codebooks 1-9 |
+| codec | causal decoder (window-128 transformer, ConvNeXt upsampling, snake-activated conv-transpose blocks), streamed in 8-frame batches with exact state carry-over; 2048 samples per frame at 44.1 kHz |
+
+Code: `src/model.rs` (DualAR), `src/generate.rs` (prompts, sampling), `src/codec.rs` (codec), `src/kernels.rs` (SIMD),
+`src/pool.rs` (threads), `src/store.rs` (model file, converter, torch checkpoint reader), `src/cli.rs`.
+
+## Quality and performance evidence
+
+Reference: the official PyTorch implementation (transformers 4.57.3, torch 2.8.0) on CPU in f32; scripts in `tools/ref/`.
+
+| check | result |
+|---|---|
+| teacher-forced semantic logits, 149 frames | max abs diff 8e-4, argmax 149/149, KL ~1e-10 |
+| teacher-forced codebook logits, 1,341 decisions | max abs diff 9e-4, argmax 1341/1341 |
+| greedy decoding from the same prompt | 149/149 frames identical to PyTorch |
+| codec decode of those codes | 116.6 dB SNR vs PyTorch; streaming == one-shot |
+| codec encode (voice cloning) | 1490/1490 codes identical |
+| whisper-small round trip | English (plain, cloned voice, 35 s two-chunk story), French and Hindi transcribe correctly |
+
+Sampling-distribution drift from PyTorch f32 (mean KL, top-50, T = 0.7), to choose `--precision`:
+
+| | semantic | codebooks |
+|---|---|---|
+| ours, exact | 7e-11 | 2e-10 |
+| ours, fast (int8) | 1.1e-3 | 1.1e-2 |
+| official PyTorch in bf16 (how the model card was evaluated) | 3.4e-3 | 1.0e-2 |
+
+Speed on an Apple M1 (4 performance + 4 efficiency cores), 8.5 s of English speech:
+
+| | wall time | real-time factor | peak RSS |
+|---|---|---|---|
+| official PyTorch, CPU f32, 8 threads | 51.1 s for 7.4 s | 6.9 | 4.0 GB |
+| tts-engine exact, 4 threads, codec in turn | 14.5 s | 1.70 | 1.56 GB |
+| tts-engine exact, 8 threads (4 codec) | 11.9 s | 1.40 | 1.57 GB |
+| tts-engine fast, 4 threads | 10.1 s | 1.20 | 1.38 GB |
+
+Generation is memory-bandwidth-bound (exact streams ~1.9 GB of weights per 46 ms audio frame; M1 sustains ~52 GB/s);
+the codec is compute-bound (~143 GFLOP per audio second). On a machine with more bandwidth and equal cores (e.g. a
+9-vCPU EPYC) both run faster; `tts-engine bench` measures it, and `--codec-threads` tunes the split.
+
+## Licence
+
+Code: Apache-2.0. The model (downloaded by `fetch`, not part of this repository) is Apache-2.0 by Edge0; its LICENSE and
+NOTICE are copied next to the converted model.

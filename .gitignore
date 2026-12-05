@@ -1,19 +1,15 @@
+/target
 .DS_Store
+*.tmp
+# local leftovers of the old browser app (never committed)
 node_modules/
 dist/
 artifacts/
 .wrangler/
 .research/
 .tmp/
-*.tmp
 .codex/
-bench/**/results.jsonl
-bench/**/.bin/
-bench/**/sandbox/
-bench/**/.dbg.mjs
-deploy/.research/
-deploy/.tmp/
-.engines-copied
-public/vendor/
 .deploy/
-!tools/espeak/dist/
+bench/
+deploy/
+public/
