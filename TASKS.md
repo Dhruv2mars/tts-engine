@@ -33,7 +33,7 @@ Decisions:
 - [x] P3-E (Opus): eSpeak NG built from pinned upstream tag, own worker, GPL source served; Kokoro live
   - verified 5 Dec: my parity rerun 24/24 Kokoro strings + raw IPA identical, long text identical; Kokoro sha unchanged per P3-E selftest. espeak-ng 1.52.0 + emsdk 7.0.2, one-line glue patch (separator _), data en+hi 0.9 MB (old 24 MB), worker heap 8 MiB (old ~45 MB).
 - [ ] Commit the espeak-ng 1.52.0 source tarball (16.9 MB) in the repo and have vendor use it first: GitHub archives can change bytes, and GPL source must stay available
-- [ ] Cleanup at the end: .tmp/emsdk (1.6 GB); drop @echogarden/espeak-ng-emscripten devDependency only if parity tool is dropped (keep for now)
+- [x] Cleanup 5 Dec: deleted .tmp/emsdk (1.6 GB) and bench/footprint/.tmp profiles (rebuild/re-seed when needed); drop @echogarden/espeak-ng-emscripten devDependency only if parity tool is dropped (keep for now)
 - [ ] Integration: canonical repo aliases (e.g. hexgrad/Kokoro-82M -> Kokoro recipe instead of "unsupported"), contract gaps from P3-A (tierNote, language, released state)
 - [ ] App readiness (5 Dec): live site works for a person (my walkthrough: Indus Pocket installed 173 MB + spoke on GPU, no console errors) but is an older build; Kokoro fails live until next deploy
   - [x] P3-G (Opus): UI ready for people: select row overflow, plain-language timings, download progress + cancel, Supertonic OpenRAIL acceptance (UI), all states at 1280/390 px, bridge e2e
