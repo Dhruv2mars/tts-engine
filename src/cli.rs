@@ -400,18 +400,18 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
             let mut pending: Vec<Frame> = Vec::new();
             let mut err: Option<String> = None;
             let t0 = Instant::now();
-            let mut inline_ms = 0f64;
+            let mut send_ms = 0f64; // frame delivery (inline decoding, or waiting on a full codec queue)
             let (frames, st) = generate::generate(&mut model, &pool_ar, &prompt, max_frames, &o.sampling, &mut rng, |f| {
                 pending.push(*f);
                 if pending.len() >= STREAM {
                     let tc = Instant::now();
                     if let Err(e) = send(std::mem::take(&mut pending), &mut inline) { err = Some(e); return false; }
-                    inline_ms += tc.elapsed().as_secs_f64() * 1e3;
+                    send_ms += tc.elapsed().as_secs_f64() * 1e3;
                 }
                 true
             })?;
             if let Some(e) = err { return Err(e); }
-            gen_ms += t0.elapsed().as_secs_f64() * 1e3 - if inline.is_some() { inline_ms } else { 0.0 };
+            gen_ms += t0.elapsed().as_secs_f64() * 1e3 - send_ms;
             send(std::mem::take(&mut pending), &mut inline)?;
             if !st.finished { unfinished += 1; }
             total_frames += frames.len();
