@@ -26,12 +26,14 @@ Decisions:
 - [x] Model file + converter (safetensors + torch .pth via own pickle reader, weight norm folded)
 - [x] DualAR model: prefill (gemm) + decode (matvec), RAS sampling, prompts (plain / reference voice)
   - verified: teacher-forced logits max|diff| 8e-4, 149/149 + 1341/1341 argmax, greedy 149/149 frames identical
-- [ ] Codec decoder (streaming, exact) + encoder (voice cloning) — subagent
-- [ ] CLI: speak (stdin/file/args, chunking with voice carry-over, streaming WAV), voice add/list/rm, fetch, info, bench
-- [ ] Perf: AR/codec overlap on separate thread groups; thread split tuning; measure on x86 (Docker amd64)
-- [ ] Linux x86_64 build (zigbuild), smoke test in Docker, release artifact
-- [ ] Quality: ASR round trip (whisper-cli) on outputs, exact vs fast listening notes
-- [ ] Remove the browser app from the tree; README for the CLI
-- [ ] Trail, sol-loop review, merge
+- [x] Codec decoder (streaming, exact) + encoder (voice cloning)
+  - verified: decode SNR 116.6 dB vs PyTorch, streaming == one-shot, encode 1490/1490 codes identical
+- [x] CLI: speak (stdin/file/args, chunking with voice carry-over, streaming WAV), voice add/list/rm, fetch, info, bench
+- [x] Perf: AR/codec overlap on separate thread groups; thread split tuning (x86 speed not measurable here: no
+  x86 box, Docker amd64 runs under Rosetta/QEMU)
+- [x] Linux x86_64 build (static musl), AVX2 parity under `qemu-x86_64 -cpu max`: logits, greedy 149/149, codec 116.5 dB
+- [x] Quality: ASR round trip (whisper-cli) on outputs, exact vs fast listening notes
+- [x] Remove the browser app from the tree; README for the CLI
+- [x] Trail, sol-loop review (4 rounds, GPT-6.2 Sol: approved), merge
 - Ideas not done: lossless 12-bit weights (4-bit exponent window + sparse fixups, -25% bytes); AVX-512 kernels (gemm
   already dispatches AVX-512 for the codec)

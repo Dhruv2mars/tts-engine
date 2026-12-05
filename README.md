@@ -37,7 +37,7 @@ Model files live in `$TTS_ENGINE_HOME` (default `$XDG_CACHE_HOME/tts-engine` or 
     tts-engine speak "Bonjour !" --voice ref.mp3 --voice-text "Transcript." -o out.wav   # one-off reference (ffmpeg for non-WAV)
 
 Each run prints one JSON line, e.g.
-`{"ok":true,"path":"hello.wav","audio_seconds":8.5,"seconds":11.9,"rtf":1.40,"first_audio_ms":1142,...,"peak_rss_mb":1569}`
+`{"ok":true,"path":"hello.wav","audio_seconds":8.7,"seconds":11.2,"rtf":1.28,"first_audio_ms":1107,...,"peak_rss_mb":1564}`
 (on stderr when the audio goes to stdout). Errors exit non-zero with `tts-engine: <reason>`.
 
 | option | default | |
@@ -79,7 +79,7 @@ Reference: the official PyTorch implementation (transformers 4.57.3, torch 2.8.0
 | teacher-forced codebook logits, 1,341 decisions | max abs diff 9e-4, argmax 1341/1341 |
 | greedy decoding from the same prompt | 149/149 frames identical to PyTorch (60/60 with a cloned-voice prompt) |
 | prompts (plain and cloned-voice) | token-for-token identical to the release processor |
-| x86 AVX2 kernels (static musl build under `qemu-x86_64 -cpu max`) | same logits (max diff 6.6e-4), greedy 149/149 identical |
+| x86 AVX2 kernels (static musl build under `qemu-x86_64 -cpu max`) | same logits (max diff 6.6e-4), greedy 149/149 identical, codec 116.5 dB SNR |
 | codec decode of those codes | 116.6 dB SNR vs PyTorch; streaming == one-shot |
 | codec encode (voice cloning) | 1490/1490 codes identical |
 | whisper-small round trip | English (plain, cloned voice, 35 s two-chunk story), French and Hindi transcribe correctly |
@@ -92,14 +92,19 @@ Sampling-distribution drift from PyTorch f32 (mean KL, top-50, T = 0.7), to choo
 | ours, fast (int8) | 1.1e-3 | 1.1e-2 |
 | official PyTorch in bf16 (how the model card was evaluated) | 3.4e-3 | 1.0e-2 |
 
-Speed on an Apple M1 (4 performance + 4 efficiency cores), 8.5 s of English speech:
+Speed on an Apple M1 (4 performance + 4 efficiency cores), `tts-engine bench` text (8.7 s of English speech), best of two
+runs with other apps using ~2 cores:
 
 | | wall time | real-time factor | peak RSS |
 |---|---|---|---|
 | official PyTorch, CPU f32, 8 threads | 51.1 s for 7.4 s | 6.9 | 4.0 GB |
-| tts-engine exact, 4 threads, codec in turn | 14.5 s | 1.70 | 1.56 GB |
-| tts-engine exact, 8 threads (4 codec) | 11.9 s | 1.40 | 1.57 GB |
-| tts-engine fast, 4 threads | 10.1 s | 1.20 | 1.38 GB |
+| tts-engine exact, 4 threads, codec in turn | 13.5 s | 1.55 | 1.56 GB |
+| tts-engine exact, 4 threads (2 codec) | 11.3 s | 1.29 | 1.52 GB |
+| tts-engine exact, 8 threads (4 codec) | 11.2 s | 1.28 | 1.56 GB |
+| tts-engine fast, 8 threads (4 codec) | 12.4 s | 1.44 | 1.19 GB |
+
+`fast` halves the weight bytes per frame, but on the M1 the codec, not generation, sets the pace once the two overlap;
+on a quieter run it reached RTF 1.20 at 4 threads. Its gain is largest where generation is the bottleneck.
 
 Generation is memory-bandwidth-bound (exact streams ~1.9 GB of weights per 46 ms audio frame; M1 sustains ~52 GB/s);
 the codec is compute-bound (~143 GFLOP per audio second). On a machine with more bandwidth and equal cores (e.g. a
