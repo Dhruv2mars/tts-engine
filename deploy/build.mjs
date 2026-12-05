@@ -8,12 +8,14 @@
 // Fails if: dist/ (or dist/index.html) is missing or is the old validation build; a file is over 25 MiB or there are
 // over 20,000 files (Workers static assets, Free plan); a pack file is over 24 MiB, missing, unlisted in every recipe,
 // or its size/sha256 differs from the recipe; a pack or vendored runtime has no licence decision in public/licenses.json;
-// a served vendored runtime lacks its licence text; deploy/config.json's COEP disagrees with docs/isolation-notes.md.
+// a served vendored runtime lacks its licence text; the served eSpeak NG files differ from tools/espeak/dist/BUILDINFO.json
+// or its source (tarball, patches, build script) is missing; deploy/config.json's COEP disagrees with docs/isolation-notes.md.
 // Writes: .deploy/** (+ _headers, deploy.json, .assetsignore) and .deploy/.worker/packs.json (bundled into the Worker).
 import { createHash } from 'node:crypto';
 import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { packRefs } from './lib/recipes.mjs';
+import { cliPackage } from './lib/cli-pack.mjs';
 
 const ROOT = resolve(import.meta.dir, '..');
 // TTS_DIST / TTS_PACKS point the build at fixtures (deploy/test.sh); the deploy itself always uses the defaults.
@@ -69,6 +71,15 @@ for (const f of ['_headers', '_redirects', '_routes.json']) {
 if (await exists(join(OUT, 'packs'))) fail('the frontend build contains /packs/: packs come only from artifacts/packs/');
 await writeFile(join(OUT, 'licenses.json'), await readFile(join(ROOT, 'public/licenses.json')));
 
+// ---- agent bridge CLI (cli/tts-engine.mjs): /cli.mjs for curl + bun/node, /cli.tgz for npx. Its default site is config.url.
+const cliPkg = await cliPackage(join(ROOT, 'cli/tts-engine.mjs'), config.url);
+const cliInfo = { version: cliPkg.version };
+for (const [name, body] of [['cli.mjs', cliPkg.mjs], ['cli.tgz', cliPkg.tgz]]) {
+  if (await exists(join(OUT, name))) warn(relative(ROOT, join(FRONT, name)) + ' replaced: deploy/build.mjs builds /' + name + ' from cli/tts-engine.mjs');
+  await writeFile(join(OUT, name), body);
+  cliInfo[name.split('.')[1]] = { path: name, bytes: body.length, sha256: sha(body) };
+}
+
 // ---- withheld paths (licence audit)
 const withheld = [];
 for (const w of config.withhold ?? []) {
@@ -88,6 +99,39 @@ if (await exists(join(OUT, 'vendor'))) {
 }
 const usedThirdParty = [];
 for (const t of licenses.thirdParty ?? []) if (t.served && await exists(join(OUT, t.path))) usedThirdParty.push(t);
+
+// ---- eSpeak NG (GPL-3.0-or-later): the served worker must be exactly what tools/espeak/build.sh made, next to its
+// complete corresponding source (pinned upstream tarball, patches, build script). BUILDINFO.json holds the hashes.
+let espeak = null;
+if (await exists(join(OUT, 'vendor/espeak'))) {
+  const E = join(OUT, 'vendor/espeak'), biPath = join(E, 'source/BUILDINFO.json');
+  if (!(await exists(biPath))) fail('/vendor/espeak/ is served without source/BUILDINFO.json: run bun run vendor');
+  else {
+    const bi = await readJson(biPath);
+    const files = [];
+    for (const [f, want] of Object.entries(bi.files)) {
+      const p = join(E, f);
+      if (!(await exists(p))) { fail('/vendor/espeak/' + f + ' is missing'); continue; }
+      const h = sha(await readFile(p));
+      if (h !== want.sha256) fail('/vendor/espeak/' + f + ': sha256 ' + h + ' is not the build in BUILDINFO.json (' + want.sha256 + ')');
+      files.push({ path: 'vendor/espeak/' + f, bytes: want.bytes, sha256: want.sha256 });
+    }
+    const tar = 'vendor/espeak/source/espeak-ng-' + bi.espeakNg + '.tar.gz';
+    if (!(await exists(join(OUT, tar)))) fail('/' + tar + ' (eSpeak NG source) is missing: GPL-3.0 needs it next to the binary');
+    else {
+      const buf = await readFile(join(OUT, tar));
+      if (sha(buf) !== bi.sourceSha256) fail('/' + tar + ': sha256 does not match the pinned source ' + bi.sourceSha256);
+      files.push({ path: tar, bytes: buf.length, sha256: bi.sourceSha256 });
+    }
+    const extra = ['vendor/espeak/source/build.sh', 'vendor/espeak/source/BUILDINFO.json', ...String(bi.patches ?? '').split(' ').filter(Boolean).map((p) => 'vendor/espeak/source/patches/' + p)];
+    for (const rel of extra) {
+      if (!(await exists(join(OUT, rel)))) { fail('/' + rel + ' (eSpeak NG source) is missing'); continue; }
+      const buf = await readFile(join(OUT, rel));
+      files.push({ path: rel, bytes: buf.length, sha256: sha(buf) });
+    }
+    espeak = { version: bi.espeakNg, emsdk: bi.emsdk, worker: 'vendor/espeak/espeakng.worker.js', files };
+  }
+}
 
 // ---- accelerated packs
 const packFiles = new Map(); // "/packs/<id>/<file>" -> { bytes, sha256, abs }
@@ -197,7 +241,7 @@ const pick = (re) => all.find((f) => re.test(f.rel))?.rel;
 const deployInfo = {
   app: 'tts-engine', builtAt: new Date().toISOString(), commit, mode: interim ? 'interim' : 'app',
   headers: base, originTrial: token ? 'set' : 'not set',
-  recipes, packs: packManifest, withheld, thirdParty: usedThirdParty.map((t) => t.id),
+  recipes, packs: packManifest, withheld, thirdParty: usedThirdParty.map((t) => t.id), espeak, cli: cliInfo,
   samples: {
     html: '/', hashedAsset: pick(/^assets\/.+\.js$/), wasm: pick(/\.wasm$/), mjs: pick(/^vendor\/.+\.m?js$/),
     recipe: recipes[0]?.url?.slice(1), llms: pick(/^llms\.txt$/), agents: pick(/^agents\.md$/), licenses: 'licenses.json',
@@ -219,7 +263,7 @@ console.log(JSON.stringify({
   packFiles: Object.keys(packManifest).length, packMiB: +(packBytes / 2 ** 20).toFixed(1),
   immutablePackFiles: Object.values(packManifest).filter((p) => p.immutable).length,
   recipes: recipes.length, largestFile: { path: '/' + (largest.rel ?? ''), MiB: +(largest.bytes / 2 ** 20).toFixed(2) },
-  withheld: withheld.map((w) => w.path), thirdParty: deployInfo.thirdParty, coep, originTrial: deployInfo.originTrial,
+  withheld: withheld.map((w) => w.path), thirdParty: deployInfo.thirdParty, espeak: espeak ? espeak.version + ', ' + espeak.files.length + ' files' : 'not served', coep, originTrial: deployInfo.originTrial,
 }, null, 1));
 for (const w of warnings) console.error('warning: ' + w);
 if (errors.length) { console.error('\nBUILD FAILED:\n- ' + errors.join('\n- ')); process.exit(1); }
@@ -234,10 +278,12 @@ function makeHeaders(h) {
   const types = { wasm: 'application/wasm', mjs: 'text/javascript; charset=utf-8', js: 'text/javascript; charset=utf-8',
     json: 'application/json; charset=utf-8', onnx: 'application/octet-stream', bin: 'application/octet-stream',
     data: 'application/octet-stream', safetensors: 'application/octet-stream', txt: 'text/plain; charset=utf-8',
-    md: 'text/markdown; charset=utf-8' };
+    md: 'text/markdown; charset=utf-8', gz: 'application/gzip', tgz: 'application/gzip', sh: 'text/plain; charset=utf-8', patch: 'text/plain; charset=utf-8' };
   for (const [ext, type] of Object.entries(types)) rule('/*.' + ext, { 'Content-Type': type });
+  rule('/vendor/espeak/COPYING', { 'Content-Type': 'text/plain; charset=utf-8' }); // GPL text (no extension)
   // Readable from any origin (agents, other tools): recipes, licences, agent docs, deploy info.
-  for (const p of ['/recipes/*', '/licenses/*', '/licenses.json', '/llms.txt', '/agents.md', '/deploy.json']) {
+  // eSpeak NG's licence and source too (GPL-3.0 source offer), and the agent bridge CLI.
+  for (const p of ['/recipes/*', '/licenses/*', '/licenses.json', '/llms.txt', '/agents.md', '/deploy.json', '/cli.mjs', '/cli.tgz', '/vendor/espeak/COPYING', '/vendor/espeak/source/*']) {
     rule(p, { 'Cross-Origin-Resource-Policy': 'cross-origin' });
     lines.splice(lines.length - 1, 0, '  Access-Control-Allow-Origin: *');
   }

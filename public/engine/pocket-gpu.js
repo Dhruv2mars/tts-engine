@@ -8,13 +8,19 @@ import { Pipelines } from './gpucore/pipelines.js';
 import { StagingRing } from './gpucore/staging.js';
 import { SubmitPacer } from './gpucore/pacer.js';
 import { PcmAssembler } from './gpucore/pcm.js';
-import { loadVerified, uploadPack, uploadPackStream, uploadStream, upload, tensorView, release } from './gpucore/weights.js';
+import { loadVerified, uploadPack, uploadPackStream, uploadStream, upload, tensorView, release, StagedWriter } from './gpucore/weights.js';
 import { SentencePieceBPE, readSafetensors, chunkText, hasDigits } from './text.js';
-import { PocketLoop, noiseInto, VOICE, DIM, LAT, H, HD, TMAX, MAXS } from './pocket-gpu/loop.js';
+import { PocketLoop, noiseInto, VOICE, DIM, LAT, H, HD, TMAX, MAXS, CAP } from './pocket-gpu/loop.js';
 import { MimiDecoder, SPF } from './pocket-gpu/mimi.js';
 
 const SR = 24000, PAD_ID = 4000, EOS = -4, TAIL = 3, MAX_LANES = 16;
 const budgetFor = (T) => Math.min(250, Math.max(75, 8 * T + 50));
+// KV slots per lane sized to the request: voice prefix + text (bucketed at 32 tokens) + up to KV_STEPS frames. Measured
+// speech runs about 2.0 to 2.5 frames per token (at most 73 frames for a 32-token chunk on the frozen seeds), so 128 steps
+// is rarely exceeded; when a lane is still talking at the cap the group reruns with the full cache (same output, slower).
+// opts.kv 'full' restores the old fixed 416-slot cache.
+const KV_STEPS = 128;
+const capFor = (Tmax, o = {}) => (o.kv === 'full' ? CAP : VOICE + (Tmax <= 32 ? 32 : TMAX) + (o.kvSteps ?? KV_STEPS) + 4 + 4);
 const DIR = 'inaya-gpu';
 const FILES = ['loop.json', 'loop.bin', 'text-lut.bin', 'mimi.json', 'mimi.bin', 'tokenizer.model', 'inaya.safetensors', 'bundle.json'];
 const LIMITS = ['maxBufferSize', 'maxStorageBufferBindingSize', 'maxStorageBuffersPerShaderStage', 'maxComputeWorkgroupStorageSize', 'maxComputeInvocationsPerWorkgroup'];
@@ -43,16 +49,23 @@ export class PocketGpuEngine {
       const ts = performance.now();
       loopIndex = json(await source.bytes('loop.json'));
       mimiLayout = json(await source.bytes('mimi.json'));
-      const lp = await uploadPackStream(gpu, loopIndex, source.chunks('loop.bin'), { capture: ['rope.freqs'] });
+      // opts.upload 'staged' (default with a source): own MAP_WRITE ring; 'write': queue.writeBuffer (the old path)
+      const writer = opts.upload === 'write' ? null : new StagedWriter(gpu);
+      const lp = await uploadPackStream(gpu, loopIndex, source.chunks('loop.bin'), { capture: ['rope.freqs'], writer });
       W = lp.buffers;
       const rf = lp.captured['rope.freqs'];
       loopFreqs = new Float32Array(rf.buffer, rf.byteOffset, rf.byteLength / 4);
       const mo = mimiLayout.rope_freqs.offset * 4;
-      const mu = await uploadStream(gpu, source.chunks('mimi.bin'), source.size('mimi.bin'), 0x80 | 0x8, 'mimi.W', [[mo, 128]]);
+      const mu = await uploadStream(gpu, source.chunks('mimi.bin'), source.size('mimi.bin'), 0x80 | 0x8, 'mimi.W', [[mo, 128]], writer);
+      await writer?.destroy();
       mimiW = mu.buffer;
       mimiFreqs = new Float32Array(mu.captured[0].buffer);
       const files = {};
-      for (const n of ['text-lut.bin', 'tokenizer.model', 'inaya.safetensors', 'bundle.json']) files[n] = await source.bytes(n);
+      // opts.lut 'rows' + source.rows(name): token embeddings are read row by row from storage at request time (4 KiB per
+      // token) instead of keeping the 16 MB table on the host for the engine's lifetime.
+      const rowsLut = opts.lut === 'rows' && typeof source.rows === 'function';
+      if (rowsLut) this.lutRows = await source.rows('text-lut.bin');
+      for (const n of [...(rowsLut ? [] : ['text-lut.bin']), 'tokenizer.model', 'inaya.safetensors', 'bundle.json']) files[n] = await source.bytes(n);
       await gpu.queue.onSubmittedWorkDone();
       const ms = performance.now() - ts;
       return { files, fetchMs: ms, verifyMs: 0, consumeMs: 0, bytes: FILES.reduce((a, n) => a + source.size(n), 0), totalMs: ms };
@@ -72,7 +85,7 @@ export class PocketGpuEngine {
     } });
     const f = L.files, tFetch = performance.now();
     const lut = f['text-lut.bin'];
-    this.lut = new Float32Array(lut.buffer, lut.byteOffset, lut.byteLength / 4);
+    if (lut) this.lut = new Float32Array(lut.buffer, lut.byteOffset, lut.byteLength / 4);
     this.bundle = JSON.parse(new TextDecoder().decode(f['bundle.json']));
     this.std = Math.sqrt(this.bundle.temperature ?? 0.3);
     this.tok = new SentencePieceBPE(f['tokenizer.model']);
@@ -92,7 +105,7 @@ export class PocketGpuEngine {
     // Shaders for the common shape (6 lanes = a ~30 s script, 8-frame decoder blocks); other shapes compile on first use.
     onProgress('compiling shaders');
     const lanes = Number(opts.warmLanes ?? 6), T = Number(opts.block ?? 8);
-    if (lanes > 0) await this.programs(lanes, T, opts.loopCfg ?? {});
+    if (lanes > 0) await this.programs(lanes, T, opts.loopCfg ?? {}, capFor(32, opts));
     const tCompile = performance.now();
     this.bytes = L.bytes;
     this.fetchMs = L.fetchMs; // weight fetch (network or Cache API)
@@ -102,10 +115,23 @@ export class PocketGpuEngine {
     this.adapterInfo = gpu.info;
   }
 
-  async programs(B, T, cfg) {
-    const prog = await this.loop.program(B, cfg);
-    const dec = await this.mimi.plan(B, T, MAXS, { lh: prog.A.LH, ref: prog.A.REF }, B + JSON.stringify(cfg));
-    return { prog, dec };
+  /** One live loop program + decoder plan (the last shape used). A request with another shape releases the previous
+   *  one first, so GPU memory does not grow with every lane count or KV size seen; pipelines stay cached. */
+  async programs(B, T, cfg, cap = CAP) {
+    const key = B + '|' + T + '|' + cap + JSON.stringify(cfg);
+    if (this.live?.key === key) return this.live;
+    if (this.live) { this.loop.free(this.live.prog); this.mimi.free(this.live.dec); this.live = null; }
+    const prog = await this.loop.program(B, cfg, cap);
+    const dec = await this.mimi.plan(B, T, MAXS, { lh: prog.A.LH, ref: prog.A.REF }, key);
+    this.live = { key, prog, dec };
+    return this.live;
+  }
+
+  /** Frees every GPU buffer and the device (the worker can then be dropped). */
+  dispose() {
+    try { this.lutRows?.close?.(); } catch { /* already closed */ }
+    this.lutRows = null; this.lut = null; this.live = null;
+    this.gpu?.device.destroy();
   }
 
   jobs(text, teacher) {
@@ -131,7 +157,8 @@ export class PocketGpuEngine {
     const parts = [], traces = [];
     let firstAt = null;
     for (let g = 0; g < jobs.length; g += width) {
-      const r = await this.runGroup(jobs.slice(g, g + width), o, prof, t0);
+      let r = await this.runGroup(jobs.slice(g, g + width), o, prof, t0, capFor(Math.max(...jobs.slice(g, g + width).map((j) => j.T)), o.teacher ? { kv: 'full' } : o));
+      if (r.overflow) { prof.kvRetries = (prof.kvRetries ?? 0) + 1; r = await this.runGroup(jobs.slice(g, g + width), o, prof, t0, CAP); }
       parts.push(r.audio);
       if (r.trace) traces.push(...r.trace);
       if (firstAt === null && r.firstAt !== null) firstAt = r.firstAt;
@@ -152,25 +179,31 @@ export class PocketGpuEngine {
     return result;
   }
 
-  async runGroup(jobs, o, prof, t0) {
+  async runGroup(jobs, o, prof, t0, cap = CAP) {
     const gpu = this.gpu, dev = gpu.device, q = dev.queue, B = jobs.length;
     const k = Math.max(1, Number(o.k ?? 4)), depth = Math.max(1, Number(o.depth ?? 2)), T = Number(o.block ?? 8);
     const schedule = o.schedule ?? 'interleave', readback = o.readback ?? 'block', decode = o.decode !== false;
     if (!['interleave', 'after'].includes(schedule) || !['block', 'end'].includes(readback)) throw new Error('bad schedule/readback');
     const teacher = !!jobs[0].ref, tracing = teacher || !!(o.trace || o.recordTrace);
-    const { prog, dec } = await this.programs(B, T, o.loopCfg ?? {});
+    const { prog, dec } = await this.programs(B, T, tracing ? { ...(o.loopCfg ?? {}), trace: true } : (o.loopCfg ?? {}), cap);
     const A = prog.A, tP = performance.now();
     const Tmax = Math.max(...jobs.map((j) => j.T));
     if (Tmax > TMAX) throw new Error('chunk longer than ' + TMAX + ' tokens');
+    if (VOICE + Tmax + k + 2 >= cap) throw new Error('KV cap too small');
     // ---- host prep: text embeddings (text_conditioner is a single Gather = LUT rows), lane table, step uniforms, noise
     const emb = new Float32Array(Tmax * B * DIM);
-    for (let t = 0; t < Tmax; t++) for (let b = 0; b < B; b++) { const id = t < jobs[b].T ? jobs[b].ids[t] : PAD_ID; emb.set(this.lut.subarray(id * DIM, (id + 1) * DIM), (t * B + b) * DIM); }
+    for (let t = 0; t < Tmax; t++) for (let b = 0; b < B; b++) {
+      const id = t < jobs[b].T ? jobs[b].ids[t] : PAD_ID, at = (t * B + b) * DIM;
+      if (this.lutRows) this.lutRows.read(id * DIM * 4, emb.subarray(at, at + DIM)); else emb.set(this.lut.subarray(id * DIM, (id + 1) * DIM), at);
+    }
     q.writeBuffer(A.EMB, 0, emb);
     const lanes = new Uint32Array(B * 4 + 4); // [padStart, padLen, eosStep+1, stopStep+1] per lane, then lanes-done count
     jobs.forEach((j, b) => { lanes[b * 4] = VOICE + j.T; lanes[b * 4 + 1] = Tmax - j.T; });
     q.writeBuffer(A.LANES, 0, lanes);
     const refSteps = teacher ? Math.max(...jobs.map((j) => j.ref.steps.length)) : 0;
-    const limit = Math.min(MAXS - k, teacher ? refSteps : Math.max(...jobs.map((j) => j.budget)));
+    const fullLimit = Math.min(MAXS - k, teacher ? refSteps : Math.max(...jobs.map((j) => j.budget)));
+    const limit = Math.min(fullLimit, cap - VOICE - Tmax - k - 2); // steps that fit this program's KV slots
+    if (teacher && limit < fullLimit) throw new Error('teacher run needs the full KV');
     const u = new Uint32Array((TMAX + limit + k) * 64);
     for (let t = 0; t < Tmax; t++) u.set([VOICE + t, 0, 2, t], t * 64);
     for (let s = 0; s < limit + k; s++) u.set([VOICE + Tmax + s, s, teacher ? 1 : 0, 0], (TMAX + s) * 64);
@@ -271,6 +304,7 @@ export class PocketGpuEngine {
       if (schedule === 'interleave' && lagDecode && !done) { const te = performance.now(); flushBlocks(s0 + n); prof.hostEncode += performance.now() - te; }
     }
     for (const r of await pacer.drain()) await r.tickets[0].discard(); // overshoot submit already queued
+    if (!teacher && !allStopped() && limit < fullLimit) { await Promise.all(reads); return { overflow: true }; } // a lane needs more KV
     const tLoop = performance.now();
     prof.loop += tLoop - tPre;
     jobs.forEach((j, b) => { j.stopFrame = st[b].stop; });

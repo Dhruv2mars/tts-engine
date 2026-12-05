@@ -14,13 +14,32 @@ Decisions:
 - Tiers per model: `gpu` (our WebGPU runtime), `wasm` (our CPU engine), `stock` (unmodified onnxruntime-web / Transformers.js).
 
 - [x] Repo created, scaffold committed (aabad14), contract for Hugging Face refs (3a1e5ee)
-- [ ] P3-A (Opus): host, Hugging Face store (OPFS, sha256, resume, offline), recipes x3, generic loader, packs, self-test
-- [ ] P3-B (Opus): Vite + React + UI SDK frontend, UI SDK bridge, WebMCP tools, JS API, headless URL mode, llms.txt, agent e2e
-- [ ] P3-C (Opus): footprint harness, baseline, floor arithmetic, reductions toward 100x, docs/footprint.md
+- [x] P3-A (Opus): host, Hugging Face store (OPFS, sha256, resume, offline), recipes x3, generic loader, packs, self-test
+  - verified 5 Dec: my own `bun tools/selftest.mjs --resume` prints "all passed" (7 runnable models x GPU on/off, same sha per seed, unload frees, pack fallback, resume).
+- [x] P3-B (Opus): Vite + React + UI SDK frontend, UI SDK bridge, WebMCP tools, JS API, headless URL mode, llms.txt, agent e2e
+  - verified 5 Dec: typecheck + build clean; e2e 4 paths x GPU on/off all pass after fixing packs serving under `vite preview` (vite.config.ts). Commit held until P3-A/P3-C land (shared working tree).
+- [x] P3-C (Opus): footprint harness, baseline, floor arithmetic, reductions toward 100x, docs/footprint.md
+  - result (bench page, not product): idle-loaded GPU 663->7 MiB (95x), WASM 1366->29 MiB (47x) via release 5 s after last request (+137 ms / +1044 ms first call after release); peak 2.0x GPU / 1.1x WASM; energy 1.0x. Floor: weights 146 MiB -> peak 100x impossible at same quality (max ~2.4x, ~3.5x with f16). GPU PCM bit-identical, teacher gate passes. See docs/footprint.md.
+- [x] P3-F (Opus): land the 6 host requests (idle release default 5 s, released state, dispose, rows(), 1 MiB chunks, mimiBlock 8), same policy for all tiers, measure the real app (UI, ?ui=0, URL mode), repo aliases, language + tierNote in contract
+  - result (real app): loaded-idle 6-38x (GPU ?ui=0 663->18 MiB 38x; WASM 30x; Supertonic 20x; Kokoro 9.8x); page itself costs 9-13 MiB so 100x idle is below the page floor; peak 1.0-1.7x, energy 1.0x (weights/arithmetic floor). Idle CPU <0.4%. Agent paths load no UI code. URL mode back-to-back peaks ~2x -> agents should prefer ?ui=0 / CLI. GPU PCM bit-identical, gate passes, speed within 3%.
+  - follow-ups: Kokoro ignores `language` (map to eSpeak voice in kokoro adapter); Supertonic stock peak 913 vs 808 baseline (pre-existing); delete bench/footprint/.tmp seeded profiles (1.2 GB) at the end
 - [x] P3-D (Opus): live at https://tts-engine.d2m.workers.dev (interim build: in-progress frontend + Indus Pocket packs), smoke 122/122, verified by me (COOP/COEP/CORP, Referrer-Policy same-origin because Hugging Face 404s requests with a workers.dev Referer, packs 206 ranges + immutable cache). Static assets fit (25 MiB/file, 20k files); only /packs/* runs the Worker (100k req/day free ~ 10k installs/day). `deploy/deploy.sh` ready. Committed c8954a7.
-- [ ] Kokoro on the live site: eSpeak NG (GPL-3.0) withheld because the vendored build names no source commit. My decision: build espeak-ng WASM ourselves from a pinned upstream tag with a published build script (exact corresponding source), run it unmodified in its own worker talking by messages; launch after P3-A finishes (touches its adapter and vendor script)
+- [x] Kokoro on the live site: eSpeak NG (GPL-3.0) withheld because the vendored build names no source commit. My decision: build espeak-ng WASM ourselves from a pinned upstream tag with a published build script (exact corresponding source), run it unmodified in its own worker talking by messages; launch after P3-A finishes (touches its adapter and vendor script) -> done by P3-E, live after next deploy
 - [ ] Supertonic: packs not served (OpenRAIL-M); stock tier from Hugging Face still works but needs a licence-acceptance step (UI) and an explicit `accept_license` flag for agent calls; fold in at integration
 - [ ] Missing ONNX Runtime ThirdPartyNotices file (not in the npm package); fetch from the release tag
 - [ ] Integrate, review, commit; final deploy; e2e against the live URL (me)
 - [ ] Owner: WebMCP origin-trial token (needs his Google sign-in; steps in deploy/NOTES.md)
 - [ ] Later (after the above): speed work resumes (E11 compiled engine, Kokoro through the compiler, live-lane decode)
+- [x] P3-E (Opus): eSpeak NG built from pinned upstream tag, own worker, GPL source served; Kokoro live
+  - verified 5 Dec: my parity rerun 24/24 Kokoro strings + raw IPA identical, long text identical; Kokoro sha unchanged per P3-E selftest. espeak-ng 1.52.0 + emsdk 7.0.2, one-line glue patch (separator _), data en+hi 0.9 MB (old 24 MB), worker heap 8 MiB (old ~45 MB).
+- [ ] Commit the espeak-ng 1.52.0 source tarball (16.9 MB) in the repo and have vendor use it first: GitHub archives can change bytes, and GPL source must stay available
+- [ ] Cleanup at the end: .tmp/emsdk (1.6 GB); drop @echogarden/espeak-ng-emscripten devDependency only if parity tool is dropped (keep for now)
+- [ ] Integration: canonical repo aliases (e.g. hexgrad/Kokoro-82M -> Kokoro recipe instead of "unsupported"), contract gaps from P3-A (tierNote, language, released state)
+- [ ] App readiness (5 Dec): live site works for a person (my walkthrough: Indus Pocket installed 173 MB + spoke on GPU, no console errors) but is an older build; Kokoro fails live until next deploy
+  - [x] P3-G (Opus): UI ready for people: select row overflow, plain-language timings, download progress + cancel, Supertonic OpenRAIL acceptance (UI), all states at 1280/390 px, bridge e2e
+  - [x] P3-H (Opus): agent bridge for shell/MCP agents without a browser: zero-dep CLI + stdio MCP server driving local headless Chromium-family browser, persistent OPFS profile, served at /cli.mjs, documented in llms.txt + README
+  - verified P3-H 5 Dec: my `bun cli/test.mjs` 27/27, no leftover browsers; warm CLI Indus 0.25 s, Kokoro 3.7 s (stock tier only -> speed work later)
+  - verified P3-G 5 Dec: screenshots checked (spoken 1280, installing 390, licence gate); bundle 159.4 kB gzip (+2.9%); bridge e2e 6/6 GPU on/off per P3-G
+  - [ ] host fixes from P3-G (after P3-F, small, do myself): install() AbortSignal (UI Cancel reloads page today); resources() default 7-8 s; sw.js caches.match ignoreVary; resolve of a missing repo must fail with unknown_model (returns unsupported + licence unknown); Kokoro size 111.9 vs 95.5 MB; list new UI controls in agents.md
+  - [ ] fix bench/agent-e2e/run.mjs docs check: compare against withCliDocs(renderDocs(kind), url) (after P3-F)
+  - [ ] after P3-F/G/H: agent-side accept_license flag; full verification (typecheck, build, selftest, e2e all paths, deploy test); commit; deploy; e2e + CLI against live URL

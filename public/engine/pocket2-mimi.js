@@ -1,8 +1,8 @@
 // Mimi decoder adapter for decode-worker.js (Pocket specifics only).
 import { numel } from './tensors.js';
 
-export async function createDecoder(ort, bytes, { states, latent = 32, samplesPerFrame = 1920 }) {
-  const session = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+export async function createDecoder(ort, bytes, { states, latent = 32, samplesPerFrame = 1920, sessionOptions = {} }) {
+  const session = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all', ...sessionOptions });
   return {
     session, frameSize: latent, samplesPerFrame,
     // state_11/12 are [2,B,past,8,64] (batch on axis 1); the other states have batch on axis 0.

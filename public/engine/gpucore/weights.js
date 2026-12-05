@@ -58,15 +58,49 @@ export function upload(gpu, data, usage, mode = 'map', label) {
   return b;
 }
 
+/** Uploads through a small ring of our own MAP_WRITE staging buffers (default 4 x 1 MiB) instead of queue.writeBuffer:
+ *  writeBuffer data travels through the browser's command transfer memory and the GPU process's upload staging, and both
+ *  pools stayed grown after the upload (measured: +45 MiB renderer, +66 MiB GPU process for 153 MB of weights). Here at
+ *  most slots x slot bytes are in flight on each side. write() offsets and lengths must be multiples of 4 (except the end
+ *  of a buffer, which is zero-padded up to 4). destroy() when done. */
+export class StagedWriter {
+  constructor(gpu, { slot = 1 << 20, slots = 4 } = {}) {
+    this.gpu = gpu; this.slot = slot; this.ready = []; this.waiters = []; this.all = []; this.inflight = new Set();
+    for (let i = 0; i < slots; i++) { const b = gpu.device.createBuffer({ size: slot, usage: 0x2 | 0x4 /* MAP_WRITE | COPY_SRC */, mappedAtCreation: true, label: 'upload' }); this.all.push(b); this.ready.push(b); }
+  }
+  async take() { while (!this.ready.length) await new Promise((r) => this.waiters.push(r)); return this.ready.pop(); }
+  async write(dst, dstOffset, data) {
+    const dev = this.gpu.device;
+    for (let o = 0; o < data.length;) {
+      const n = Math.min(this.slot, data.length - o), n4 = Math.ceil(n / 4) * 4;
+      const sb = await this.take();
+      const m = new Uint8Array(sb.getMappedRange(0, n4));
+      m.set(data.subarray(o, o + n)); if (n4 > n) m.fill(0, n, n4);
+      sb.unmap();
+      const enc = dev.createCommandEncoder(); enc.copyBufferToBuffer(sb, 0, dst, dstOffset + o, n4); dev.queue.submit([enc.finish()]);
+      const p = sb.mapAsync(0x2).then(() => { this.inflight.delete(p); this.ready.push(sb); this.waiters.shift()?.(); });
+      this.inflight.add(p);
+      o += n;
+    }
+  }
+  async flush() { await Promise.all([...this.inflight]); }
+  async destroy() { await this.flush(); for (const b of this.all) b.destroy(); this.all = []; this.ready = []; }
+}
+
 /** Streams a tensor pack into one STORAGE buffer per tensor. chunks: async iterable of { offset, data } covering the blob in
  *  order (data may be a reused buffer: it is consumed before the next chunk is pulled). Tensors inside one chunk upload
  *  straight from it; a tensor that straddles chunks is assembled first (peak host memory: one chunk + one tensor).
  *  capture: tensor names whose bytes are also returned on the host. Returns { buffers, captured }. */
-export async function uploadPackStream(gpu, index, chunks, { usage = 0x80 | 0x8, capture = [] } = {}) {
+export async function uploadPackStream(gpu, index, chunks, { usage = 0x80 | 0x8, capture = [], writer = null } = {}) {
   const entries = Object.entries(index.tensors).sort((a, b) => a[1].offset - b[1].offset);
   const buffers = {}, captured = {}, partial = new Map();
-  const done = (name, bytes) => { buffers[name] = upload(gpu, bytes, usage, 'write', name); if (capture.includes(name)) captured[name] = bytes.slice(); };
-  for (const [name, t] of entries) if (t.bytes === 0) done(name, new Uint8Array(0));
+  const done = async (name, bytes) => {
+    if (capture.includes(name)) captured[name] = bytes.slice();
+    if (!writer) { buffers[name] = upload(gpu, bytes, usage, 'write', name); return; }
+    buffers[name] = gpu.buffer(bytes.byteLength, usage | 0x8, null, name);
+    await writer.write(buffers[name], 0, bytes);
+  };
+  for (const [name, t] of entries) if (t.bytes === 0) await done(name, new Uint8Array(0));
   let first = 0;
   for await (const { offset, data } of chunks) {
     const end = offset + data.length;
@@ -76,12 +110,12 @@ export async function uploadPackStream(gpu, index, chunks, { usage = 0x80 | 0x8,
       if (t.offset >= end) break;
       const a = Math.max(t.offset, offset), b = Math.min(t.offset + t.bytes, end);
       if (a >= b || buffers[name]) continue;
-      if (t.offset >= offset && t.offset + t.bytes <= end) { done(name, data.subarray(t.offset - offset, t.offset - offset + t.bytes)); continue; }
+      if (t.offset >= offset && t.offset + t.bytes <= end) { await done(name, data.subarray(t.offset - offset, t.offset - offset + t.bytes)); continue; }
       let p = partial.get(name);
       if (!p) partial.set(name, (p = { buf: new Uint8Array(t.bytes), got: 0 }));
       p.buf.set(data.subarray(a - offset, b - offset), a - t.offset);
       p.got += b - a;
-      if (p.got === t.bytes) { done(name, p.buf); partial.delete(name); }
+      if (p.got === t.bytes) { await done(name, p.buf); partial.delete(name); }
     }
   }
   const missing = entries.filter(([n]) => !buffers[n]).map(([n]) => n);
@@ -90,11 +124,16 @@ export async function uploadPackStream(gpu, index, chunks, { usage = 0x80 | 0x8,
 }
 
 /** Streams one file into one GPU buffer (same slicing as upload(..., 'write')). ranges: [[offset, bytes]] copied out to the host. */
-export async function uploadStream(gpu, chunks, size, usage, label, ranges = []) {
+export async function uploadStream(gpu, chunks, size, usage, label, ranges = [], writer = null) {
   const b = gpu.buffer(size, usage | 0x8, null, label), SL = 8 << 20;
   const caps = ranges.map(([, n]) => new Uint8Array(n));
   for await (const { offset, data } of chunks) {
     if (offset % 4) throw new Error('unaligned chunk');
+    if (writer) {
+      await writer.write(b, offset, data);
+      ranges.forEach(([ro, rn], i) => { const a = Math.max(ro, offset), z = Math.min(ro + rn, offset + data.length); if (a < z) caps[i].set(data.subarray(a - offset, z - offset), a - ro); });
+      continue;
+    }
     const n = Math.floor(data.byteLength / 4) * 4;
     for (let o = 0; o < n; o += SL) gpu.queue.writeBuffer(b, offset + o, data, o, Math.min(SL, n - o));
     if (n < data.byteLength) { const tail = new Uint8Array(4); tail.set(data.subarray(n)); gpu.queue.writeBuffer(b, offset + n, tail); }

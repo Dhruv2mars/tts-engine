@@ -5,7 +5,8 @@
 // run deploy/build.mjs (or deploy.sh) afterwards before a real deploy.
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, rm, writeFile, cp } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { espeakFiles } from '../tools/espeak/files.mjs';
 
 const ROOT = resolve(import.meta.dir, '..');
 // --current: skip the fixtures and test whatever .deploy/ holds now (run deploy/build.mjs first).
@@ -24,8 +25,8 @@ await writeFile(join(DIST, 'vendor/ort/ort.wasm.min.mjs'), 'export default 1;\n'
 await writeFile(join(DIST, 'vendor/ort/ort-wasm-simd-threaded.wasm'), Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]));
 await writeFile(join(DIST, 'llms.txt'), '# tts-engine\n');
 await writeFile(join(DIST, 'agents.md'), '# agents\n');
-await mkdir(join(DIST, 'vendor/espeak'), { recursive: true });
-await writeFile(join(DIST, 'vendor/espeak/espeak-ng.js'), '// must be withheld\n');
+// eSpeak NG (GPL-3.0): the real build and its source (tools/espeak/), served and checked byte for byte by the smoke test
+for (const [from, dest] of await espeakFiles()) { await mkdir(dirname(join(DIST, dest)), { recursive: true }); await cp(from, join(DIST, dest)); }
 
 const a = randomBytes(3 * 1024 * 1024 + 7), b = randomBytes(1000);
 const nameB = 'mimi.bin.' + sha(b).slice(0, 12) + '.000';

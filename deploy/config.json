@@ -8,12 +8,7 @@
   "coep": "require-corp",
   "permissionsPolicy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
   "//withhold": "Paths left out of the public build even if the frontend build contains them (licence audit: deploy/LICENSES.md).",
-  "withhold": [
-    {
-      "path": "vendor/espeak",
-      "reason": "eSpeak NG (GPL-3.0): the exact corresponding source of @echogarden/espeak-ng-emscripten 0.3.5 cannot be identified, so the source offer GPL-3.0 section 6 requires cannot be made. See deploy/LICENSES.md."
-    }
-  ],
+  "withhold": [],
   "smoke": {
     "//": "Hugging Face files the live page fetches to prove cross-origin model downloads work under the live headers.",
     "hfFiles": [

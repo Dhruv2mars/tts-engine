@@ -142,15 +142,35 @@
   },
   {
    "id": "espeak-ng",
-   "name": "eSpeak NG (Emscripten build, @echogarden/espeak-ng-emscripten 0.3.5)",
-   "served": false,
+   "name": "eSpeak NG 1.52.0 (WebAssembly build by tools/espeak/build.sh)",
+   "version": "1.52.0",
+   "served": true,
    "path": "vendor/espeak/",
    "license": {
     "spdx": "GPL-3.0-or-later",
     "url": "https://www.gnu.org/licenses/gpl-3.0.html"
    },
-   "reason": "Serving GPL-3.0 object code obliges the site to offer its exact Corresponding Source (section 6). The npm package 0.3.5 names no source commit, and the fork branch it was built from was rewritten in July 2026, so the exact source cannot be identified. It is also loaded into the same worker as the engine code, which makes the engine part of a combined GPL work.",
-   "toEnable": "Build eSpeak NG to WASM from a pinned commit, serve that commit's source archive (or link it at a fixed URL) next to the binary, and run it in its own Worker that talks to the engine only by messages; or publish the app's source under GPL-3.0."
+   "runsAs": "A separate program in its own Web Worker. The app exchanges messages with it (text in, phonemes out) and does not link or import it.",
+   "modified": "One patch to the Emscripten port glue (emscripten/espeakng_glue.cpp, 2026-12-05): phonemes in the IPA trace are separated by \"_\" instead of a space. The eSpeak NG library itself is unmodified. Data limited to English and Hindi dictionaries.",
+   "source": {
+    "upstream": "https://github.com/espeak-ng/espeak-ng/tree/1.52.0",
+    "tarball": "/vendor/espeak/source/espeak-ng-1.52.0.tar.gz",
+    "sha256": "bb4338102ff3b49a81423da8a1a158b420124b055b60fa76cfb4b18677130a23",
+    "patches": [
+     "/vendor/espeak/source/patches/0001-glue-ipa-phoneme-separator.patch"
+    ],
+    "buildScript": "/vendor/espeak/source/build.sh",
+    "buildInfo": "/vendor/espeak/source/BUILDINFO.json",
+    "toolchain": "Emscripten 7.0.2 (emsdk)"
+   },
+   "notices": [
+    "/licenses/espeak-ng/SOURCE.md",
+    "/vendor/espeak/COPYING",
+    "/vendor/espeak/source/espeak-ng-1.52.0.tar.gz",
+    "/vendor/espeak/source/build.sh",
+    "/vendor/espeak/source/patches/0001-glue-ipa-phoneme-separator.patch",
+    "/vendor/espeak/source/BUILDINFO.json"
+   ]
   }
  ]
 }

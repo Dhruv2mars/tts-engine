@@ -1,0 +1,127 @@
+{
+ "recipe": 1,
+ "name": "kokoro",
+ "repo": "onnx-community/Kokoro-82M-v1.0-ONNX",
+ "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+ "title": "Kokoro 82M",
+ "description": "Kokoro-82M v1.0 (8-bit quantized) with the eSpeak NG phonemizer; Hindi and US-English voices, Hinglish by script runs; 24 kHz.",
+ "frontend": "eSpeak NG 1.52.0 phonemizer (GPL-3.0, own Web Worker, source at /vendor/espeak/source/), Devanagari runs as hi and Latin runs as en-us, mapped to the Kokoro vocabulary from tokenizer.json.",
+ "languages": [
+  "hi",
+  "en"
+ ],
+ "voices": [
+  {
+   "id": "hf_alpha",
+   "name": "Alpha (hi, female)",
+   "languages": [
+    "hi",
+    "en"
+   ]
+  },
+  {
+   "id": "hf_beta",
+   "name": "Beta (hi, female)",
+   "languages": [
+    "hi",
+    "en"
+   ]
+  },
+  {
+   "id": "hm_omega",
+   "name": "Omega (hi, male)",
+   "languages": [
+    "hi",
+    "en"
+   ]
+  },
+  {
+   "id": "hm_psi",
+   "name": "Psi (hi, male)",
+   "languages": [
+    "hi",
+    "en"
+   ]
+  },
+  {
+   "id": "af_heart",
+   "name": "Heart (en-US, female)",
+   "languages": [
+    "en"
+   ]
+  },
+  {
+   "id": "af_bella",
+   "name": "Bella (en-US, female)",
+   "languages": [
+    "en"
+   ]
+  }
+ ],
+ "sampleRate": 24000,
+ "attribution": "Original model: hexgrad/Kokoro-82M (Apache-2.0). Phonemizer: eSpeak NG 1.52.0 (GPL-3.0), a separate program served from /vendor/espeak/ with its licence and source.",
+ "adapter": "engine/adapters/kokoro.js",
+ "tiers": [
+  {
+   "tier": "stock",
+   "requires": {},
+   "hf": [
+    "onnx/model_quantized.onnx",
+    "tokenizer.json",
+    "voices/hf_alpha.bin",
+    "voices/hf_beta.bin",
+    "voices/hm_omega.bin",
+    "voices/hm_psi.bin",
+    "voices/af_heart.bin",
+    "voices/af_bella.bin"
+   ],
+   "runtime": [
+    "ort",
+    "espeak"
+   ]
+  }
+ ],
+ "lock": {
+  "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+  "author": "onnx-community",
+  "license": {
+   "name": "Apache-2.0",
+   "url": "https://www.apache.org/licenses/LICENSE-2.0",
+   "attribution": "onnx-community/Kokoro-82M-v1.0-ONNX (revision 1939ad2) by onnx-community on Hugging Face, based on hexgrad/Kokoro-82M; licence: Apache-2.0. Original model: hexgrad/Kokoro-82M (Apache-2.0). Phonemizer: eSpeak NG 1.52.0 (GPL-3.0), a separate program served from /vendor/espeak/ with its licence and source."
+  },
+  "files": {
+   "onnx/model_quantized.onnx": {
+    "bytes": 92361116,
+    "sha256": "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478"
+   },
+   "tokenizer.json": {
+    "bytes": 3497,
+    "gitOid": "4280f55fc1c32211bc9bb4d55545759a00054ecd"
+   },
+   "voices/af_bella.bin": {
+    "bytes": 522240,
+    "sha256": "f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b"
+   },
+   "voices/af_heart.bin": {
+    "bytes": 522240,
+    "sha256": "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b"
+   },
+   "voices/hf_alpha.bin": {
+    "bytes": 522240,
+    "sha256": "040be6a4425411cc01fda5fd06693c76bfa78572632852bc8cda9c99232ffb56"
+   },
+   "voices/hf_beta.bin": {
+    "bytes": 522240,
+    "sha256": "cd83ae0bb9b2e4e4fb92b4973bd8d1822ca0036d3c498bf4fc89aa8e33917cc7"
+   },
+   "voices/hm_omega.bin": {
+    "bytes": 522240,
+    "sha256": "b02d9222d9ed00ce26b302173a862c2c93f96cc40b5c422b8d14910b9ff34137"
+   },
+   "voices/hm_psi.bin": {
+    "bytes": 522240,
+    "sha256": "644daf88ba8aeb7bd08950bbdcd4453bb280864e49dc4df93fabc6be32e03f37"
+   }
+  }
+ }
+}

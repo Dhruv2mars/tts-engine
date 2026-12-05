@@ -16,3 +16,4 @@ deploy/.tmp/
 .engines-copied
 public/vendor/
 .deploy/
+!tools/espeak/dist/

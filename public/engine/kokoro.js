@@ -1,4 +1,5 @@
-// Kokoro-82M v1.0 ONNX driver with an espeak-ng (full data) front-end.
+// Kokoro-82M v1.0 ONNX driver with an eSpeak NG front-end. eSpeak NG runs as its own program in its own Worker
+// (engine/espeak.js); this driver only sends it text and gets phonemes back.
 // G2P mode "runs": each script run is phonemised in its own language (Devanagari -> hi, Latin -> en-US)
 // and the phoneme strings are joined into ONE utterance, so a single voice vector speaks Hinglish in one pass.
 
@@ -24,7 +25,8 @@ export class KokoroEngine {
   sampleRate = 24000;
   voices = ['hf_alpha', 'hf_beta', 'hm_omega', 'hm_psi', 'af_heart', 'af_bella', 'hf_alpha+af_heart'];
 
-  async init({ ort, loadBytes, loadEspeak, sessionOptions = {}, variant = 'model_quantized', onProgress = () => {} }) {
+  // phonemizer: { words(text, voice) -> Promise<string[][]> } (words of eSpeak IPA tokens), e.g. engine/espeak.js.
+  async init({ ort, loadBytes, phonemizer, sessionOptions = {}, variant = 'model_quantized', onProgress = () => {} }) {
     this.ort = ort; this.loadBytes = loadBytes; this.variant = variant = variant ?? 'model_quantized';
     const t0 = performance.now();
     const model = await loadBytes(`kokoro/onnx/${variant}.onnx`);
@@ -34,21 +36,18 @@ export class KokoroEngine {
     onProgress('creating session');
     this.session = await ort.InferenceSession.create(model, sessionOptions);
     try { model.buffer.transfer?.(0); } catch { /* shared */ } // ONNX Runtime has its own copy now
-    const m = await loadEspeak();
-    this.espeak = new m.eSpeakNGWorker();
+    this.phonemizer = await phonemizer;
     this.sessionMs = performance.now() - t1;
     this.voiceData = new Map();
   }
 
-  espeakIPA(text, voice, lang) {
-    this.espeak.set_voice(voice);
-    const r = this.espeak.synthesize_ipa(text);
-    return r.ipa.trim().replace(/\([a-z-]+\)_?/g, '').split(/\s+/).filter(Boolean)
-      .map((w) => w.split('_').filter(Boolean).map((t) => mapToken(t.replace(/-/g, ''), lang)).join('')).join(' ');
+  async espeakIPA(text, voice, lang) {
+    const words = await this.phonemizer.words(text, voice);
+    return words.map((w) => w.map((t) => mapToken(t.replace(/-/g, ''), lang)).join('')).join(' ');
   }
 
   // Returns a phoneme string in Kokoro's alphabet.
-  g2p(text, mode = 'runs') {
+  async g2p(text, mode = 'runs') {
     const parts = text.replace(/\s+/g, ' ').trim().split(PUNCT);
     let out = '';
     for (const part of parts) {
@@ -57,15 +56,15 @@ export class KokoroEngine {
       const anyHi = /[ऀ-ॿ]/.test(part);
       if (mode === 'espeak-hi' || !/[A-Za-z]/.test(part) || !anyHi) {
         // single language segment (or let espeak's own hi->en switch handle Latin words)
-        out += (anyHi || mode === 'espeak-hi' ? this.espeakIPA(part, 'inc/hi', 'hi') : this.espeakIPA(part, 'gmw/en-US', 'en')) + ' ';
+        out += (anyHi || mode === 'espeak-hi' ? await this.espeakIPA(part, 'inc/hi', 'hi') : await this.espeakIPA(part, 'gmw/en-US', 'en')) + ' ';
         continue;
       }
       // mixed segment: split into script runs
       const runs = part.match(/[ऀ-ॿ][ऀ-ॿ\s]*|[A-Za-z][A-Za-z'\s-]*|[^ऀ-ॿA-Za-z]+/g) || [];
       for (const run of runs) {
         if (!run.trim()) continue;
-        if (/[ऀ-ॿ]/.test(run)) out += this.espeakIPA(run, 'inc/hi', 'hi') + ' ';
-        else if (/[A-Za-z]/.test(run)) out += this.espeakIPA(run, 'gmw/en-US', 'en') + ' ';
+        if (/[ऀ-ॿ]/.test(run)) out += await this.espeakIPA(run, 'inc/hi', 'hi') + ' ';
+        else if (/[A-Za-z]/.test(run)) out += await this.espeakIPA(run, 'gmw/en-US', 'en') + ' ';
       }
     }
     return Array.from(out.trim()).filter((c) => V2I.has(c)).join('');
@@ -88,7 +87,7 @@ export class KokoroEngine {
     const pcm = []; let firstAudioMs = null, phonemes = '';
     // One forward pass per sentence: gives a first-audio point and keeps inputs under the 510-token limit.
     for (const s of sentences) {
-      const ph = this.g2p(s, g2p); phonemes += (phonemes ? ' ' : '') + ph;
+      const ph = await this.g2p(s, g2p); phonemes += (phonemes ? ' ' : '') + ph;
       const ids = Array.from(ph).map((c) => V2I.get(c)).slice(0, 508);
       if (!ids.length) continue;
       const input = BigInt64Array.from([0, ...ids, 0], BigInt);

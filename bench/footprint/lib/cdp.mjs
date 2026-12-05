@@ -41,23 +41,28 @@ export async function attachAll(cdp) {
   const { targetInfos } = await cdp.send('Target.getTargets');
   for (const t of targetInfos) {
     if (!['page', 'worker', 'service_worker', 'shared_worker'].includes(t.type) || t.url.startsWith('chrome') || t.url.startsWith('devtools')) continue;
-    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
-    sessions.set(sessionId, { sessionId, type: t.type, url: t.url, targetId: t.targetId });
-    await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId).catch(() => {});
+    if (/ort-wasm|pthread/.test(t.url)) continue;
+    try {
+      const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: t.targetId, flatten: true }, undefined, 5000);
+      sessions.set(sessionId, { sessionId, type: t.type, url: t.url, targetId: t.targetId });
+      await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId, 5000).catch(() => {});
+    } catch { /* busy or gone */ }
   }
   await new Promise((r) => setTimeout(r, 300));
   return { list: () => [...sessions.values()], detach: async () => { off(); for (const s of sessions.values()) await cdp.send('Target.detachFromTarget', { sessionId: s.sessionId }).catch(() => {}); } };
 }
 
 /** V8 heap usage per JS context (page and every worker): used/total heap, embedder heap, ArrayBuffer backing stores. */
-export async function heapUsage(cdp, { gc = false } = {}) {
+export async function heapUsage(cdp, { gc = false, budgetMs = 20000 } = {}) {
   const a = await attachAll(cdp);
-  const out = [];
+  const out = [], t0 = Date.now();
   try {
     for (const s of a.list()) {
+      // WASM pthread workers (onnxruntime's thread pool) block in Atomics.wait and never answer: skip them.
+      if (/ort-wasm|pthread/.test(s.url) || Date.now() - t0 > budgetMs) { out.push({ type: s.type, url: s.url.replace(/^https?:\/\/[^/]+/, ''), skipped: true }); continue; }
       try {
-        if (gc) await cdp.send('HeapProfiler.collectGarbage', {}, s.sessionId, 30000);
-        const h = await cdp.send('Runtime.getHeapUsage', {}, s.sessionId, 30000);
+        if (gc) await cdp.send('HeapProfiler.collectGarbage', {}, s.sessionId, 5000);
+        const h = await cdp.send('Runtime.getHeapUsage', {}, s.sessionId, 5000);
         out.push({ type: s.type, url: s.url.replace(/^https?:\/\/[^/]+/, ''), ...h });
       } catch (e) { out.push({ type: s.type, url: s.url, error: e.message }); }
     }

@@ -3,11 +3,32 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "bun server.mjs",
+    "dev": "vite",
     "pack": "bun tools/pack.mjs",
-    "selftest": "bun tools/selftest.mjs"
+    "selftest": "bun tools/selftest.mjs",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
+    "agent-e2e": "bun bench/agent-e2e/run.mjs",
+    "cli": "bun cli/tts-engine.mjs",
+    "cli:test": "bun cli/test.mjs"
   },
   "devDependencies": {
-    "playwright-core": "1.65.2"
+    "@echogarden/espeak-ng-emscripten": "0.3.5",
+    "@huggingface/transformers": "4.3.2",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "onnxruntime-web": "1.31.1",
+    "playwright-core": "1.65.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  },
+  "dependencies": {
+    "@ui-sdk/core": "0.1.0-beta.24",
+    "@ui-sdk/react": "0.1.0-beta.24",
+    "react": "^19",
+    "react-dom": "^19"
   }
 }

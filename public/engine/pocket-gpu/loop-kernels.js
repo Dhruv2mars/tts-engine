@@ -105,7 +105,7 @@ export function linear({ K, N, B, R = 8, T = 128, E, wtype, epi, CAP = 0, MODN =
 //   epilogue 'affine': *w + b ; 'mod': (affine?) then x*(1+scale)+shift (Slice/Add/Mul/Add adaLN modulate)
 //   epilogue 'out'   : affine, writes conditioning (+history) and the EOS logit (Gather last + Gemm N=1)
 // ---------------------------------------------------------------------------------------------------------------
-export function rownorm({ D, B, eps, pro = 'none', epi = 'affine', affine = true, T = 256, MODN = 0, SHOFF = 0, SCOFF = 0, NL = B }) {
+export function rownorm({ D, B, eps, pro = 'none', epi = 'affine', affine = true, T = 256, MODN = 0, SHOFF = 0, SCOFF = 0, NL = B, hist = true }) {
   const per = D / T;
   const b = [['x', pro === 'none' ? 'read' : 'rw', 'array<f32>']];
   if (affine) b.push(['lw', 'read', 'array<f32>'], ['lb', 'read', 'array<f32>']);
@@ -113,7 +113,7 @@ export function rownorm({ D, B, eps, pro = 'none', epi = 'affine', affine = true
   if (pro === 'embed') b.push(['wi', 'read', 'array<f32>'], ['bos', 'read', 'array<f32>'], ['seq', 'read', 'array<f32>'], ['tref', 'read', 'array<f32>'], ['emb', 'read', 'array<f32>']);
   if (pro === 'inproj') b.push(['wi', 'read', 'array<f32>'], ['bi', 'read', 'array<f32>'], ['noise', 'read', 'array<f32>']);
   if (epi === 'mod') b.push(['mdl', 'read', 'array<f32>']);
-  if (epi === 'out') b.push(['hist', 'rw', 'array<f32>'], ['ew', 'read', 'array<f32>'], ['eb', 'read', 'array<f32>'], ['eos', 'rw', 'array<f32>']);
+  if (epi === 'out') { if (hist) b.push(['hist', 'rw', 'array<f32>']); b.push(['ew', 'read', 'array<f32>'], ['eb', 'read', 'array<f32>'], ['eos', 'rw', 'array<f32>']); }
   b.push(epi === 'out' ? ['ctrl', 'rw', 'array<atomic<u32>>'] : ['ctrl', 'read', 'array<vec4<u32>>']);
   let s = HDR + bind(b) + 'var<workgroup> red: array<f32, ' + T / 4 + '>;\nvar<workgroup> lat: array<f32, 32>;\nvar<workgroup> gate_: u32;\n';
   s += 'fn wsum(v: f32, tid: u32, sl: u32, ss: u32) -> f32 {\n  let t = subgroupAdd(v); if (sl == 0u) { red[tid / ss] = t; }\n  workgroupBarrier();\n  var a = 0.0; for (var q = 0u; q < ' + T + 'u / ss; q++) { a += red[q]; }\n  workgroupBarrier();\n  return a;\n}\n';
@@ -144,7 +144,7 @@ export function rownorm({ D, B, eps, pro = 'none', epi = 'affine', affine = true
     if (affine) s += '  y' + i + ' = y' + i + ' * lw[' + idx + '] + lb[' + idx + '];\n';
     if (epi === 'mod') s += '  y' + i + ' = y' + i + ' * (mdl[b * ' + MODN + 'u + ' + SCOFF + 'u + ' + idx + '] + 1.0) + mdl[b * ' + MODN + 'u + ' + SHOFF + 'u + ' + idx + '];\n';
     s += '  out[base + ' + idx + '] = y' + i + ';\n';
-    if (epi === 'out') { s += '  hist[(P.step * ' + B + 'u + b) * ' + D + 'u + ' + idx + '] = y' + i + ';\n'; dot.push('y' + i + ' * ew[' + idx + ']'); }
+    if (epi === 'out') { if (hist) s += '  hist[(P.step * ' + B + 'u + b) * ' + D + 'u + ' + idx + '] = y' + i + ';\n'; dot.push('y' + i + ' * ew[' + idx + ']'); }
   }
   if (epi === 'out') {
     s += '  let e = wsum(' + dot.join(' + ') + ', tid, sl, ss);\n  if (tid == 0u) { let ev = e + eb[0]; eos[P.step * ' + B + 'u + b] = ev;\n';
@@ -192,7 +192,7 @@ export function attend({ B, H = 16, D = 64, CAP, T = 128, U = 4, NL = B }) {
 // R rows per thread (strided by 32), KS groups split K; partial sums reduced through workgroup memory. No subgroup ops.
 // Covers the same ONNX ops / epilogues as linear().
 // ---------------------------------------------------------------------------------------------------------------
-export function linearKN({ K, N, B, R = 2, KS = 8, wtype, epi, CAP = 0, MODN = 0, GOFF = 0, ln = null, NL = B }) {
+export function linearKN({ K, N, B, R = 2, KS = 8, wtype, epi, CAP = 0, MODN = 0, GOFF = 0, ln = null, NL = B, PRE = 0 }) {
   const T = 32 * KS, NR = 32 * R, RB = R * B, KB = K / 4;
   if (N % NR) throw new Error('linearKN: N % (32R) for N=' + N);
   if (KB % KS) throw new Error('linearKN: K/4 % KS');
@@ -285,7 +285,7 @@ export function linearKN({ K, N, B, R = 2, KS = 8, wtype, epi, CAP = 0, MODN = 0
     s += '    if (part < 2u) { let lnr = ctrl[bl]; let pe = lnr.x + lnr.y; let qp = select(pp, pp - lnr.y, pp >= pe);\n';
     s += '      let c = rope[qp * 32u + d / 2u]; let sn = rope[' + CAP * 32 + 'u + qp * 32u + d / 2u]; let r0 = v0 * c - v1 * sn; let r1 = v0 * sn + v1 * c; v0 = r0; v1 = r1; }\n';
     s += '    if (part == 0u) { out[b * 1024u + hd] = v0; out[b * 1024u + hd + 1u] = v1; }\n';
-    s += '    else { let oo = ((bl * 16u + h) * ' + CAP + 'u + pp) * 64u + d; if (part == 1u) { kc[oo] = v0; kc[oo + 1u] = v1; } else { vc[oo] = v0; vc[oo + 1u] = v1; } }\n  }\n';
+    s += '    else { let oo = ((bl * 16u + h) * ' + (CAP - PRE) + 'u + pp' + (PRE ? ' - ' + PRE + 'u' : '') + ') * 64u + d; if (part == 1u) { kc[oo] = v0; kc[oo + 1u] = v1; } else { vc[oo] = v0; vc[oo + 1u] = v1; } }\n  }\n';
   }
   s += '}\n';
   return { code: s, bindings: b.map(([, k]) => k), names: b.map(([n]) => n), wg: [N / NR, 1, 1] };
@@ -296,25 +296,32 @@ export function linearKN({ K, N, B, R = 2, KS = 8, wtype, epi, CAP = 0, MODN = 0
 // one slice of the valid positions and writes (max m, sum l, unnormalized o[64]); attnCombine rescales and merges the
 // S partials per (lane, head). Same ONNX coverage as attend(); only the summation order differs.
 // ---------------------------------------------------------------------------------------------------------------
-export function attendSplit({ B, H = 16, CAP, S = 4, T = 64, U = 4, NL = B }) {
+// PRE > 0: slots [0, PRE) (the voice prefix, identical in every lane) are read from pk/pv [H][PRE][64] shared by all lanes;
+// the lane caches kc/vc hold slots [PRE, CAP). Same values and the same summation order as PRE = 0.
+export function attendSplit({ B, H = 16, CAP, S = 4, T = 64, U = 4, NL = B, PRE = 0 }) {
   if (T !== 64) throw new Error('attendSplit: T=64');
   const b = [['q', 'read', 'array<vec4<f32>>'], ['kc', 'read', 'array<vec4<f32>>'], ['vc', 'read', 'array<f32>'], ['po', 'rw', 'array<f32>'], ['pml', 'rw', 'array<vec2<f32>>'], ['ctrl', 'read', 'array<vec4<u32>>']];
+  if (PRE) b.push(['pk', 'read', 'array<vec4<f32>>'], ['pv', 'read', 'array<f32>']);
   let s = HDR + bind(b) + 'var<workgroup> p: array<f32, ' + Math.ceil(CAP / S) + '>;\nvar<workgroup> red: array<f32, 16>;\nvar<workgroup> gate_: u32;\n';
+  if (PRE) s += 'fn vat(j: u32, vb: u32, pvb: u32) -> f32 { if (j < ' + PRE + 'u) { return pv[pvb + j * 64u]; } return vc[vb + (j - ' + PRE + 'u) * 64u]; }\n';
   s += '@compute @workgroup_size(64)\nfn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) sl: u32, @builtin(subgroup_size) ss: u32) {\n';
   s += '  if (tid == 0u) { gate_ = ctrl[' + NL + 'u].x; }\n  if (workgroupUniformLoad(&gate_) >= ' + NL + 'u) { return; }\n';
   s += '  let h = wg.x; let b = wg.y; let bl = b % ' + NL + 'u; let sp = wg.z; let L = P.pos + b / ' + NL + 'u + 1u; let ln = ctrl[bl]; let ps = ln.x; let pe = ln.x + ln.y;\n';
   s += '  let ch = (L + ' + (S - 1) + 'u) / ' + S + 'u; let j0 = sp * ch; let j1 = min(L, j0 + ch);\n';
-  s += '  let qb = (b * 1024u + h * 64u) / 4u; let kb = (bl * ' + H + 'u + h) * ' + CAP + 'u;\n';
+  s += '  let qb = (b * 1024u + h * 64u) / 4u; let kb = (bl * ' + H + 'u + h) * ' + (CAP - PRE) + 'u;\n';
   for (let i = 0; i < 16; i++) s += '  let q' + i + ' = q[qb + ' + i + 'u];\n';
-  s += '  var m = -3.0e38;\n  for (var j = j0 + tid; j < j1; j += 64u) {\n    var sc = -3.0e38;\n    if (j < ps || j >= pe) { let o = (kb + j) * 16u;\n      sc = (' +
-    Array.from({ length: 16 }, (_, i) => 'dot(q' + i + ', kc[o + ' + i + 'u])').join(' + ') + ') * 0.125; m = max(m, sc); }\n    p[j - j0] = sc;\n  }\n';
+  const dots = (buf) => '(' + Array.from({ length: 16 }, (_, i) => 'dot(q' + i + ', ' + buf + '[o + ' + i + 'u])').join(' + ') + ')';
+  s += '  var m = -3.0e38;\n  for (var j = j0 + tid; j < j1; j += 64u) {\n    var sc = -3.0e38;\n    if (j < ps || j >= pe) { ' +
+    (PRE ? 'var dd = 0.0; if (j < ' + PRE + 'u) { let o = (h * ' + PRE + 'u + j) * 16u; dd = ' + dots('pk') + '; } else { let o = (kb + j - ' + PRE + 'u) * 16u; dd = ' + dots('kc') + '; }\n      sc = dd * 0.125;'
+      : 'let o = (kb + j) * 16u;\n      sc = ' + dots('kc') + ' * 0.125;') + ' m = max(m, sc); }\n    p[j - j0] = sc;\n  }\n';
   s += '  { let t = subgroupMax(m); if (sl == 0u) { red[tid / ss] = t; } }\n  workgroupBarrier();\n  var mx = -3.0e38; for (var q2 = 0u; q2 < 64u / ss; q2++) { mx = max(mx, red[q2]); }\n  workgroupBarrier();\n';
   s += '  var sum = 0.0;\n  for (var j = j0 + tid; j < j1; j += 64u) { var e = 0.0; if ((j < ps || j >= pe) && mx > -1.0e38) { e = exp(p[j - j0] - mx); } p[j - j0] = e; sum += e; }\n';
   s += '  { let t = subgroupAdd(sum); if (sl == 0u) { red[tid / ss] = t; } }\n  workgroupBarrier();\n  var tot = 0.0; for (var q2 = 0u; q2 < 64u / ss; q2++) { tot += red[q2]; }\n';
-  s += '  let vb = kb * 64u + tid; ' + Array.from({ length: U }, (_, u) => 'var o' + u + ' = 0.0;').join(' ') + '\n  var j = j0;\n';
-  s += '  for (; j + ' + (U - 1) + 'u < j1; j += ' + U + 'u) { ' + Array.from({ length: U }, (_, u) => 'let v' + u + ' = vc[vb + (j + ' + u + 'u) * 64u];').join(' ') + ' ' +
+  const ld = (jx) => (PRE ? 'vat(' + jx + ', vb, pvb)' : 'vc[vb + (' + jx + ') * 64u]');
+  s += '  let vb = kb * 64u + tid; ' + (PRE ? 'let pvb = h * ' + PRE * 64 + 'u + tid; ' : '') + Array.from({ length: U }, (_, u) => 'var o' + u + ' = 0.0;').join(' ') + '\n  var j = j0;\n';
+  s += '  for (; j + ' + (U - 1) + 'u < j1; j += ' + U + 'u) { ' + Array.from({ length: U }, (_, u) => 'let v' + u + ' = ' + ld('j + ' + u + 'u') + ';').join(' ') + ' ' +
     Array.from({ length: U }, (_, u) => 'o' + u + ' += p[j + ' + u + 'u - j0] * v' + u + ';').join(' ') + ' }\n';
-  s += '  for (; j < j1; j++) { o0 += p[j - j0] * vc[vb + j * 64u]; }\n';
+  s += '  for (; j < j1; j++) { o0 += p[j - j0] * ' + ld('j') + '; }\n';
   s += '  let slot = (b * ' + H + 'u + h) * ' + S + 'u + sp;\n  po[slot * 64u + tid] = ' + Array.from({ length: U }, (_, u) => 'o' + u).join(' + ') + ';\n';
   s += '  if (tid == 0u) { pml[slot] = vec2<f32>(mx, tot); }\n}\n';
   return { code: s, bindings: b.map(([, k]) => k), names: b.map(([n]) => n), wg: [H, B, S] };

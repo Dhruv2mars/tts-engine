@@ -34,6 +34,12 @@ export interface ModelInfo {
   downloadBytes: number;      // bytes that install() fetches for activeTier
   installed: boolean;         // all files for activeTier are in local storage and verified
   loaded: boolean;            // in memory and ready to speak
+  /** Why activeTier is not the model's best tier this session, e.g. "pack ... is unreachable; falling back from gpu to wasm". */
+  tierNote?: string;
+  /** Set when the ref named a different repo that this app maps to this one, e.g. "hexgrad/Kokoro-82M" (PyTorch weights)
+   *  resolves to its ONNX export "onnx-community/Kokoro-82M-v1.0-ONNX". id is the repo actually used; aliasNote says why. */
+  resolvedFrom?: ModelRef;
+  aliasNote?: string;
 }
 
 export interface InstallProgress {
@@ -49,7 +55,23 @@ export interface SpeakRequest {
   voice?: string;                    // default: the model's first voice
   format?: 'wav' | 'opus' | 'pcm';   // default 'wav'
   seed?: number;                     // same seed + same text => same audio on the same tier
+  /** BCP 47 language of the text, one of the model's languages (multilingual models such as Supertonic use it to pick
+   *  the language tag). Default: the model decides (detects from the text, or its first language). */
+  language?: string;
+  /** Release the model this long (ms) after its last request: its worker, GPU buffers and WASM heaps are freed and the
+   *  next request reloads it from local storage (no download). Default: the host's releaseAfterMs, 5000. 0 = keep it loaded
+   *  until unload(). Sticky: applies to this model from this request on. */
+  releaseAfterMs?: number;
   signal?: AbortSignal;
+}
+
+export interface ResourcesOptions {
+  agentMemory?: boolean;              // default true
+}
+
+export interface LoadOptions {
+  /** Same as SpeakRequest.releaseAfterMs. */
+  releaseAfterMs?: number;
 }
 
 export interface SpeakResult {
@@ -62,8 +84,13 @@ export interface SpeakResult {
   model: string;
   voice: string;
   tier: Tier;
-  timings: { totalMs: number; firstAudioMs: number; loadMs: number }; // loadMs = 0 when already loaded
+  /** loadMs = 0 when the model was already loaded. reload = true when this request reloaded a model the host had released
+   *  after idle (loadMs is then the price of the release policy). */
+  timings: { totalMs: number; firstAudioMs: number; loadMs: number; reload: boolean };
 }
+
+/** loaded: in memory, ready to speak. released: freed after idle; reloads from local storage on the next request. */
+export type ModelState = 'loaded' | 'released';
 
 /** Everything the page is costing the machine right now. Fields the browser cannot report are null. */
 export interface Resources {
@@ -75,13 +102,16 @@ export interface Resources {
     agentBytes: number | null;        // performance.measureUserAgentSpecificMemory(), if available
   };
   storage: { usedBytes: number; quotaBytes: number; perModel: Record<string, number> };
-  loaded: Array<{ model: string; tier: Tier; gpuBytes: number; wasmHeapBytes: number; idleMs: number }>;
+  /** Models loaded this session. state "loaded": in memory. state "released": installed, freed after releaseAfterMs of idle
+   *  (gpuBytes and wasmHeapBytes are 0); the next request reloads it from local storage in about loadMs. unload() forgets it. */
+  loaded: Array<{ model: string; tier: Tier; state: ModelState; gpuBytes: number; wasmHeapBytes: number; idleMs: number;
+    releaseAfterMs: number; loadMs: number }>;
   busy: boolean;
 }
 
 export type HostEvent =
   | { type: 'install-progress'; progress: InstallProgress }
-  | { type: 'state'; model: string; state: 'installing' | 'installed' | 'loading' | 'ready' | 'speaking' | 'unloaded' | 'error'; detail?: string };
+  | { type: 'state'; model: string; state: 'installing' | 'installed' | 'loading' | 'ready' | 'speaking' | 'released' | 'unloaded' | 'error'; detail?: string };
 
 export interface TtsHost {
   /** Featured recipes plus everything installed locally. Never downloads model files. */
@@ -92,12 +122,13 @@ export interface TtsHost {
   install(modelId: string, onProgress?: (p: InstallProgress) => void): Promise<void>;
   uninstall(modelId: string): Promise<void>;
   /** Bring an installed model into memory. speak() calls this itself; exposed so callers can pre-warm. */
-  load(modelId: string): Promise<void>;
+  load(modelId: string, options?: LoadOptions): Promise<void>;
   /** Free all memory held for a model (GPU buffers, WASM heaps, workers). No id = everything. */
   unload(modelId?: string): Promise<void>;
   /** Installs and loads if needed, then generates. One request at a time; later calls queue. */
   speak(req: SpeakRequest): Promise<SpeakResult>;
-  resources(): Promise<Resources>;
+  /** agentMemory: false skips measureUserAgentSpecificMemory (it can take seconds); memory.agentBytes is then null. */
+  resources(options?: ResourcesOptions): Promise<Resources>;
   on(listener: (e: HostEvent) => void): () => void;
   readonly version: string;
 }

@@ -320,6 +320,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------- streaming state: copy the last P samples of every row into its prefix ----------------
+/** Streaming conv state kept outside the activation buffer, so activations can share memory by liveness.
+ *  dir 'save': TAIL[row][p] = BUF[row][T + p] (last P columns); 'load': BUF[row][p] = TAIL[row][p]. Same values as tailCopy. */
+export function tailIO({ rows, P, T, dir }) {
+  const groups = ceil(rows * P, 64);
+  const code = `
+@group(0) @binding(0) var<storage, read_write> ${dir === 'save' ? 'TAIL' : 'BUF'}: array<f32>;
+@group(0) @binding(1) var<storage, read> ${dir === 'save' ? 'BUF' : 'TAIL'}: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x + gid.y * ${Math.min(groups, 65535) * 64}u;
+  if (i >= ${rows * P}u) { return; }
+  let row = i / ${P}u; let p = i % ${P}u;
+  ${dir === 'save' ? `TAIL[i] = BUF[row * ${P + T}u + ${T}u + p];` : `BUF[row * ${P + T}u + p] = TAIL[i];`}
+}`;
+  return { code, bindings: dir === 'save' ? ['TAIL', 'BUF'] : ['BUF', 'TAIL'], dispatch: [Math.min(groups, 65535), ceil(groups, 65535), 1] };
+}
+
 export function tailCopy({ rows, P, T }) {
   const groups = ceil(rows * P, 64);
   const code = `

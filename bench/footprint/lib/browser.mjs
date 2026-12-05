@@ -3,6 +3,7 @@ import { chromium } from 'playwright';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { mkdtemp, rm, mkdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { connectCdp } from './cdp.mjs';
 
 export const HERE = new URL('../', import.meta.url).pathname;
@@ -24,9 +25,13 @@ export async function startServer(dir, env = {}) {
   return { base, pid: proc.pid, stop: async () => { proc.kill(); await new Promise((r) => proc.once('close', r)); } };
 }
 
-export async function launch({ gpu = true, extraArgs = [] } = {}) {
+/** seed: a profile directory to start from (APFS clone, so OPFS installs survive between runs without a new download);
+ *  when it does not exist yet, the profile of this run is saved there on close. */
+export async function launch({ gpu = true, extraArgs = [], seed = null } = {}) {
   await mkdir(TMP, { recursive: true });
   const profile = await mkdtemp(TMP + 'helium-');
+  const seeded = seed && existsSync(seed);
+  if (seeded) { await rm(profile, { recursive: true, force: true }); execFileSync('cp', ['-cR', seed, profile]); }
   const port = 9300 + Math.floor(Math.random() * 600);
   const args = ['--no-first-run', '--no-default-browser-check', '--remote-debugging-port=' + port,
     '--enable-blink-features=ForceEagerMeasureMemory', '--enable-precise-memory-info',
@@ -35,7 +40,13 @@ export async function launch({ gpu = true, extraArgs = [] } = {}) {
     ...(gpu ? ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist'] : ['--disable-gpu'])];
   const context = await chromium.launchPersistentContext(profile, { executablePath: helium, headless: true, args, env: { ...process.env, TMPDIR: TMP } });
   let cdp;
-  const close = async () => { try { cdp?.close(); await context.close(); } finally { await rm(profile, { recursive: true, force: true }); } };
+  const close = async () => {
+    try { cdp?.close(); await context.close(); }
+    finally {
+      if (seed && !seeded) { try { execFileSync('cp', ['-cR', profile, seed]); } catch { /* best effort */ } }
+      await rm(profile, { recursive: true, force: true });
+    }
+  };
   try {
     const rows = execFileSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' }).split('\n');
     const row = rows.find((l) => l.includes(helium) && l.includes('--user-data-dir=' + profile));

@@ -6,6 +6,9 @@ import { HERE } from './browser.mjs';
 
 const BIN = HERE + '.bin/tree';
 const MiB = 2 ** 20;
+/** Kinds left out of the totals (kept in perKind): Helium's own component-extension renderer, which wanders by itself
+ *  and which a page cannot cause, and the tracing utility that CDP memory dumps start. */
+export const EXCLUDE = new Set(['renderer:extension', 'utility:tracing']);
 export function buildSampler() {
   execFileSync('mkdir', ['-p', HERE + '.bin']);
   execFileSync('clang', ['-O2', '-Wall', HERE + 'lib/tree.c', '-o', BIN]);
@@ -47,7 +50,7 @@ export async function startSampler(rootPid, { intervalMs = 100, power = true } =
   for (let i = 0; i < 50 && !samples.length; i++) await new Promise((r) => setTimeout(r, 100));
   if (!samples.length) throw new Error('no tree samples');
 
-  const sumBy = (procs, f) => { const by = {}; let total = 0; for (const p of procs) { const v = f(p); by[p.kind] = (by[p.kind] ?? 0) + v; total += v; } return { total, by }; };
+  const sumBy = (procs, f) => { const by = {}; let total = 0; for (const p of procs) { const v = f(p); by[p.kind] = (by[p.kind] ?? 0) + v; if (!EXCLUDE.has(p.kind)) total += v; } return { total, by }; };
   const resetWorks = () => samples.some((s) => s.procs.some((p) => p.fpInt < p.fpLife));
 
   return {
@@ -69,7 +72,7 @@ export async function startSampler(rootPid, { intervalMs = 100, power = true } =
       for (const s of w) for (const p of s.procs) { if (!first.has(p.key)) first.set(p.key, { ...p, ms: s.ms }); last.set(p.key, { ...p, ms: s.ms }); }
       const dur = (w[w.length - 1].ms - w[0].ms) / 1000;
       const cpuBy = {}; let cpu = 0, energy = 0;
-      for (const [k, a] of first) { const b = last.get(k); const c = (b.cpu - a.cpu) / 1e9 / dur; cpuBy[a.kind] = (cpuBy[a.kind] ?? 0) + c; cpu += c; energy += (b.energy - a.energy) / 1e9; }
+      for (const [k, a] of first) { const b = last.get(k); const c = (b.cpu - a.cpu) / 1e9 / dur; cpuBy[a.kind] = (cpuBy[a.kind] ?? 0) + c; if (EXCLUDE.has(a.kind)) continue; cpu += c; energy += (b.energy - a.energy) / 1e9; }
       const hostCores = w[0].host != null ? (w[w.length - 1].host - w[0].host) / dur : null;
       const p = pw.filter((x) => x.ms >= t0 && x.ms <= t1);
       const pm = (k) => (p.length ? p.reduce((a, x) => a + (x[k] ?? 0), 0) / p.length : null);

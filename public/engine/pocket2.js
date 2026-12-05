@@ -50,7 +50,7 @@ export class PocketV2Engine {
     // The decoder worker builds its own session meanwhile; its model bytes are transferred, not copied.
     const decoder = DecodePipeline.start(new URL('./decode-worker.js', import.meta.url), {
       ortUrl, wasmPaths, wasmBinary, threads: opts.mimiThreads ?? 2, module: new URL('./pocket2-mimi.js', import.meta.url).href,
-      opts: { states: this.bundle.mimi_state.map((s) => s.shape) },
+      opts: { states: this.bundle.mimi_state.map((s) => s.shape), sessionOptions: opts.mimiSessionOptions ?? {} },
     }, mimi, opts.mimiWorkers ?? 2);
     const mk = async (path, o = sessionOptions) => {
       const tf = performance.now(), b = await loadBytes(path);

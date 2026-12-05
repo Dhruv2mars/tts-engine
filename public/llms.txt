@@ -1,23 +1,77 @@
 # tts-engine
 
-> Text-to-speech that runs entirely in the browser tab: models download once into local storage, inference runs on WebGPU or WASM threads, no server sees the text. Built for AI agents; humans can use the same page.
+> Text-to-speech that runs entirely in the browser tab. Name any model by its Hugging Face repo id; the browser downloads it from Hugging Face once, caches it, and runs it on WebGPU or WASM. No server sees the text or the audio. Built for AI agents; people use the same page.
+
+The same content with more detail on the UI bridge is at /agents.md.
+
+## From a shell or an MCP client (no browser access needed)
+
+Coding agents with a shell (Claude Code, Codex and the like) but no WebMCP browser: use the bridge CLI. It starts a local headless Chromium-family browser (Helium, Chrome, Chromium, Edge or Brave), opens this site in it and calls the same tools, so the model still runs on your machine (WebGPU, else WASM). It writes the audio to a file and prints JSON. One file, no dependencies; needs Bun or Node 22+.
+
+```sh
+curl -fsSL https://tts-engine.d2m.workers.dev/cli.mjs -o tts-engine.mjs
+bun tts-engine.mjs speak --model onnx-community/Kokoro-82M-v1.0-ONNX --text "Your order has shipped." --voice af_heart --seed 7 -o order.wav
+echo "Text from stdin." | bun tts-engine.mjs speak --model onnx-community/Kokoro-82M-v1.0-ONNX -o out.wav
+# node tts-engine.mjs ... works too; or without keeping a file:
+npx -y https://tts-engine.d2m.workers.dev/cli.tgz speak ...
+bunx --package https://tts-engine.d2m.workers.dev/cli.tgz tts-engine speak ...
+```
+
+speak prints `{"ok": true, "path", "sha256", "bytes", "durationMs", "sampleRate", "tier", "model", "voice", "format", "timings", "bridge"}` and exits 0; a tool error prints the same `{"ok": false, "error"}` as the tools below and exits 1. Flags map to the speak arguments (`--voice`, `--seed`, `--format wav|opus|pcm`, `--language`); `-o` takes a file, a directory, or `-` for stdout. Other commands: `list`, `resolve <repo>`, `install <repo>`, `resources`, `tools` (the tool schemas), `call <tool> '<json>'`, `status`, `stop`. Options: `--browser <path>` (or TTS_ENGINE_BROWSER), `--url <site>`, `--no-gpu`, `--no-daemon`, `--idle <minutes>`, `--home <cache dir>`.
+
+Models stay cached in a browser profile under `~/.cache/tts-engine` (`%LOCALAPPDATA%\tts-engine` on Windows). The browser keeps running in the background and exits after 5 idle minutes, so repeated calls skip its start (a warm call costs the generation plus about 50 ms from the CLI, 15 ms over MCP); `--no-daemon` closes it after each call.
+
+**MCP server (stdio):** `tts-engine mcp` serves the tools below, read from the page at startup. `speak` takes `output` (file or directory) instead of `delivery`, writes the file, and returns its path, an audio content block when the file is 1 MB or less, and a `resource_link`.
+
+```sh
+# Claude Code
+claude mcp add tts-engine -- npx -y https://tts-engine.d2m.workers.dev/cli.tgz mcp
+# Codex
+codex mcp add tts-engine -- npx -y https://tts-engine.d2m.workers.dev/cli.tgz mcp
+```
+
+Or in a config file (Claude Code `.mcp.json`, Codex `~/.codex/config.toml`):
+
+```json
+{
+  "mcpServers": {
+    "tts-engine": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "https://tts-engine.d2m.workers.dev/cli.tgz",
+        "mcp"
+      ]
+    }
+  }
+}
+```
+
+```toml
+[mcp_servers.tts-engine]
+command = "npx"
+args = ["-y", "https://tts-engine.d2m.workers.dev/cli.tgz", "mcp"]
+startup_timeout_sec = 60
+```
 
 ## How to call it
 
-Open the site root (`/`) in a Chromium browser, then use any one of these. All four run the same handlers and return the same JSON.
+Open the site root in a Chromium browser. Every interface below runs the same handlers and returns the same JSON for the same call.
 
-1. **WebMCP** (browser exposes `document.modelContext`; Chrome 149+ origin trial or `chrome://flags/#enable-webmcp-testing` / `--enable-features=WebMCP`): the page registers the tools below on load.
-2. **JavaScript**: `await window.ttsEngineTools.call(name, args)` returns the tool result. `window.ttsEngineTools.ready` resolves when the engine is up; `window.ttsEngine` is the raw host (`src/contract.d.ts`).
-3. **URL mode**: `/?tool=<name>&<arg>=<value>...` runs one tool on load. Wait for `document.documentElement.dataset.toolState` to be `done` or `error`, then read the JSON in `<script type="application/json" id="tool-result">`. Integer args are parsed from the query string.
-4. **Clicking**: `#model`, `#voice`, `#format` (selects), `#text`, `#speak`; wait for `#status[data-state="done"]` (or `error`, reason in `data-detail`); read `#result` attributes `data-sha256`, `data-bytes`, `data-duration-ms`, `data-filename`; click `#download` to save the file.
+1. **WebMCP** (when the browser has `document.modelContext`: Chrome 149+ with the WebMCP origin trial, `chrome://flags/#enable-webmcp-testing`, or the `--enable-features=WebMCP` switch): the page registers the tools below on load as `list_models`, `resolve_model`, `install_model`, `load_model`, `speak`, `get_resources`, `unload_model`, `uninstall_model`.
+2. **JavaScript** (always available): open `/?ui=0` (the page without its interface, lighter) or `/`, then `await window.ttsEngineTools.call(name, args)` returns the tool result. `await window.ttsEngineTools.ready` waits for the engine; `window.ttsEngineTools.list()` returns the tool definitions with input and output JSON Schemas; `window.ttsEngine` is the raw engine host.
+3. **URL mode** (no JavaScript access needed, fastest): open `/?tool=<name>&<arg>=<value>…`. The page runs that one tool without loading the interface, sets `document.documentElement.dataset.toolState` to `running`, then `done` or `error`, and writes the JSON result into `<script type="application/json" id="tool-result">`. Number arguments are parsed from the query string. With `delivery=download` the audio file lands in the browser's download folder.
+4. **UI SDK agent bridge** (operates the visible interface semantically): `window.uiAgent` has `snapshot()`, `act({ steps })` and `query({ text, within })`, and the same three are registered over WebMCP as `snapshot`, `act`, `query` when the browser supports it. See "Operating the interface" below.
 
-Every result has `ok`. On failure it is `{"ok": false, "error": {"code", "message", "hint"?, "valid"?}}`; `valid` lists accepted values (model ids, voice ids, enum values). Codes: `invalid_input`, `unknown_tool`, `unknown_model`, `unknown_voice`, `no_supported_tier`, `aborted`, `host_error`.
+Fallback order for an agent: WebMCP tools if listed, else `window.ttsEngineTools.call` if you can run page JavaScript, else URL mode.
+
+Every result has `ok`. On failure: `{"ok": false, "error": {"code", "message", "hint"?, "valid"?}}`. `valid` lists accepted values (runnable model ids, voice ids, enum values). Codes: `invalid_input`, `unknown_tool`, `unknown_model` (repo not found), `unsupported_model` (repo exists but this app cannot run it; message says why), `unknown_voice`, `no_supported_tier`, `aborted`, `host_error`.
 
 ## Tools
 
 ### list_models
 
-List the text-to-speech models this page can run in the browser, with voices, languages, download size, licence, and whether each is installed (cached locally) and loaded (in memory). Call this to choose a model and voice id for speak. Never downloads anything.
+List the featured text-to-speech models and every model installed in this browser, with voices, languages, licence, download size, the tier this browser will use, and whether each is installed (cached) and loaded (in memory). Never downloads model files. Any other Hugging Face repo can be tried with resolve_model.
 
 Input schema:
 
@@ -29,7 +83,7 @@ Input schema:
 }
 ```
 
-Example (JavaScript):
+Example:
 
 ```js
 await window.ttsEngineTools.call("list_models", {})
@@ -37,42 +91,48 @@ await window.ttsEngineTools.call("list_models", {})
 
 Same call in URL mode: `/?tool=list_models`
 
-Result (values illustrative; the full output schema is registered with WebMCP and in `ttsEngineTools.list()`):
+Result (values illustrative):
 
 ```json
 {
   "ok": true,
   "models": [
     {
-      "id": "indus-pocket",
-      "name": "Indus Pocket TTS",
+      "id": "onnx-community/Kokoro-82M-v1.0-ONNX",
+      "name": "Kokoro 82M",
+      "description": "82M-parameter English TTS.",
+      "source": {
+        "repo": "onnx-community/Kokoro-82M-v1.0-ONNX",
+        "revision": "main",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX"
+      },
+      "support": "recipe",
+      "runnable": true,
       "languages": [
-        "hi",
         "en"
       ],
       "voices": [
         {
-          "id": "inaya",
-          "name": "Inaya",
+          "id": "af_heart",
+          "name": "Heart",
           "languages": [
-            "hi",
             "en"
           ]
         }
       ],
-      "defaultVoice": "inaya",
+      "defaultVoice": "af_heart",
       "sampleRate": 24000,
       "license": {
-        "name": "CC BY 4.0",
-        "url": "https://creativecommons.org/licenses/by/4.0/",
-        "attribution": "..."
+        "name": "Apache-2.0",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0",
+        "attribution": "Kokoro by hexgrad."
       },
       "tiers": [
         "gpu",
-        "wasm"
+        "stock"
       ],
       "activeTier": "gpu",
-      "downloadBytes": 123456789,
+      "downloadBytes": 92000000,
       "installed": false,
       "loaded": false
     }
@@ -80,9 +140,9 @@ Result (values illustrative; the full output schema is registered with WebMCP an
 }
 ```
 
-### install_model
+### resolve_model
 
-Download a model's files for this browser's tier into local storage and verify them. Idempotent and resumable. Optional: speak installs on demand; call this only to pre-fetch. First install downloads 100-200 MB.
+Look up any Hugging Face repo (metadata only, no weights): whether this app can run it and on which tier, its voices, licence and download size. A repo it cannot run returns runnable false with unsupportedReason. A repo that does not exist returns error unknown_model.
 
 Input schema:
 
@@ -93,7 +153,7 @@ Input schema:
     "model": {
       "type": "string",
       "minLength": 1,
-      "description": "Model id from list_models, e.g. \"indus-pocket\"."
+      "description": "Hugging Face repo id \"owner/name\" (optionally \"owner/name@revision\") or a https://huggingface.co/owner/name URL. list_models gives featured ids, e.g. \"onnx-community/Kokoro-82M-v1.0-ONNX\"."
     }
   },
   "required": [
@@ -103,45 +163,64 @@ Input schema:
 }
 ```
 
-Example (JavaScript):
+Example:
 
 ```js
-await window.ttsEngineTools.call("install_model", {"model":"indus-pocket"})
+await window.ttsEngineTools.call("resolve_model", {"model":"https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX"})
 ```
 
-Same call in URL mode: `/?tool=install_model&model=indus-pocket`
+Same call in URL mode: `/?tool=resolve_model&model=https%3A%2F%2Fhuggingface.co%2Fonnx-community%2FKokoro-82M-v1.0-ONNX`
 
-Result (values illustrative; the full output schema is registered with WebMCP and in `ttsEngineTools.list()`):
+Result (values illustrative):
 
 ```json
 {
   "ok": true,
-  "model": "indus-pocket",
-  "tier": "gpu",
-  "downloadBytes": 123456789,
-  "storageBytes": 123456789,
-  "alreadyInstalled": false,
-  "ms": 8123,
-  "progress": [
-    {
-      "phase": "download",
-      "loadedBytes": 0,
-      "totalBytes": 123456789,
-      "atMs": 3
+  "model": {
+    "id": "onnx-community/Kokoro-82M-v1.0-ONNX",
+    "name": "Kokoro 82M",
+    "description": "82M-parameter English TTS.",
+    "source": {
+      "repo": "onnx-community/Kokoro-82M-v1.0-ONNX",
+      "revision": "main",
+      "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX"
     },
-    {
-      "phase": "done",
-      "loadedBytes": 123456789,
-      "totalBytes": 123456789,
-      "atMs": 8120
-    }
-  ]
+    "support": "recipe",
+    "runnable": true,
+    "languages": [
+      "en"
+    ],
+    "voices": [
+      {
+        "id": "af_heart",
+        "name": "Heart",
+        "languages": [
+          "en"
+        ]
+      }
+    ],
+    "defaultVoice": "af_heart",
+    "sampleRate": 24000,
+    "license": {
+      "name": "Apache-2.0",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "attribution": "Kokoro by hexgrad."
+    },
+    "tiers": [
+      "gpu",
+      "stock"
+    ],
+    "activeTier": "gpu",
+    "downloadBytes": 92000000,
+    "installed": false,
+    "loaded": false
+  }
 }
 ```
 
-### speak
+### install_model
 
-Synthesize speech from text entirely in this browser and return the encoded audio. One call is enough: the model is downloaded (first use only, 100-200 MB, then cached) and loaded on demand. Long text is fine (chunked internally). Delivery: "inline" puts base64 audio in the result (default when the audio is under 1 MB); "download" saves a file named <model>-<voice>-<sha256[0:12]>.<ext> to the browser's download folder and returns the filename (default for larger audio); "url" returns a blob: URL usable inside this page only. Always returns sha256 of the audio bytes so a saved file can be verified. Same text + seed + voice + format on the same tier gives byte-identical audio.
+Download a model's files for this browser's tier from Hugging Face into local storage and verify them. Idempotent and resumable. Optional: speak installs on demand; call this to pre-fetch.
 
 Input schema:
 
@@ -152,17 +231,114 @@ Input schema:
     "model": {
       "type": "string",
       "minLength": 1,
-      "description": "Model id from list_models, e.g. \"indus-pocket\"."
+      "description": "Hugging Face repo id \"owner/name\" (optionally \"owner/name@revision\") or a https://huggingface.co/owner/name URL. list_models gives featured ids, e.g. \"onnx-community/Kokoro-82M-v1.0-ONNX\"."
+    }
+  },
+  "required": [
+    "model"
+  ],
+  "additionalProperties": false
+}
+```
+
+Example:
+
+```js
+await window.ttsEngineTools.call("install_model", {"model":"onnx-community/Kokoro-82M-v1.0-ONNX"})
+```
+
+Same call in URL mode: `/?tool=install_model&model=onnx-community%2FKokoro-82M-v1.0-ONNX`
+
+Result (values illustrative):
+
+```json
+{
+  "ok": true,
+  "model": "onnx-community/Kokoro-82M-v1.0-ONNX",
+  "tier": "gpu",
+  "downloadBytes": 92000000,
+  "storageBytes": 92000000,
+  "alreadyInstalled": false,
+  "ms": 8123
+}
+```
+
+### load_model
+
+Bring a model into memory ahead of speak (installs it first if needed) and set how long it stays there after its last request. Optional: speak loads on demand. By default a model is released 5000 ms after its last request so an idle page costs almost nothing; the next speak reloads it from local storage (no download) and reports the reload time.
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Hugging Face repo id \"owner/name\" (optionally \"owner/name@revision\") or a https://huggingface.co/owner/name URL. list_models gives featured ids, e.g. \"onnx-community/Kokoro-82M-v1.0-ONNX\"."
+    },
+    "releaseAfterMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400000,
+      "description": "Free the model this many ms after its last request (worker, GPU and WASM memory); the next call reloads it from local storage without downloading and reports timings.reload true and the reload time in timings.loadMs. Default 5000. 0 keeps it loaded until unload_model. Applies to this model from this call on."
+    }
+  },
+  "required": [
+    "model"
+  ],
+  "additionalProperties": false
+}
+```
+
+Example:
+
+```js
+await window.ttsEngineTools.call("load_model", {"model":"onnx-community/Kokoro-82M-v1.0-ONNX","releaseAfterMs":60000})
+```
+
+Same call in URL mode: `/?tool=load_model&model=onnx-community%2FKokoro-82M-v1.0-ONNX&releaseAfterMs=60000`
+
+Result (values illustrative):
+
+```json
+{
+  "ok": true,
+  "model": "onnx-community/Kokoro-82M-v1.0-ONNX",
+  "tier": "gpu",
+  "loadMs": 140,
+  "releaseAfterMs": 60000,
+  "resources": {
+    "…": "as get_resources"
+  }
+}
+```
+
+### speak
+
+Synthesize speech from text in this browser and return the encoded audio. One call is enough: the model is downloaded from Hugging Face (first use only, then cached), installed and loaded on demand. delivery: "inline" returns base64 (default when the audio is under 1000000 bytes); "download" saves a file named <model-slug>-<voice>-<sha256[0:12]>.<ext> to the browser's download folder (default above that); "url" returns a blob: URL usable inside this page only. Always returns sha256 of the audio bytes, bytes, durationMs, sampleRate, tier and timings. Same text, voice, format and seed on the same tier give byte-identical audio.
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Hugging Face repo id \"owner/name\" (optionally \"owner/name@revision\") or a https://huggingface.co/owner/name URL. list_models gives featured ids, e.g. \"onnx-community/Kokoro-82M-v1.0-ONNX\"."
     },
     "text": {
       "type": "string",
       "minLength": 1,
       "maxLength": 20000,
-      "description": "Text to speak, in a language the model lists. Up to 20000 characters."
+      "description": "Text to speak, in a language the model lists. Up to 20000 characters; long text is chunked internally."
     },
     "voice": {
       "type": "string",
-      "description": "Voice id from list_models for this model. Default: the model's first voice."
+      "description": "Voice id from the model's voices. Default: its first voice."
     },
     "format": {
       "type": "string",
@@ -172,13 +348,13 @@ Input schema:
         "pcm"
       ],
       "default": "wav",
-      "description": "wav = 16-bit PCM WAV; opus = Ogg Opus (much smaller); pcm = raw samples, no header."
+      "description": "wav: 16-bit PCM WAV. opus: Ogg Opus, about 10x smaller. pcm: raw samples, no header."
     },
     "seed": {
       "type": "integer",
       "minimum": 0,
       "maximum": 4294967295,
-      "description": "Fixes sampling noise for reproducible output."
+      "description": "Fixes sampling noise so the output is reproducible."
     },
     "delivery": {
       "type": "string",
@@ -187,7 +363,17 @@ Input schema:
         "download",
         "url"
       ],
-      "description": "How to return the audio. Default: inline if the audio is under 1 MB, else download."
+      "description": "How to return the audio. Default: inline under 1000000 bytes, else download."
+    },
+    "language": {
+      "type": "string",
+      "description": "BCP 47 code of the text's language, one of the model's languages (multilingual models use it). Default: the model detects it."
+    },
+    "releaseAfterMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400000,
+      "description": "Free the model this many ms after its last request (worker, GPU and WASM memory); the next call reloads it from local storage without downloading and reports timings.reload true and the reload time in timings.loadMs. Default 5000. 0 keeps it loaded until unload_model. Applies to this model from this call on."
     }
   },
   "required": [
@@ -198,26 +384,26 @@ Input schema:
 }
 ```
 
-Example (JavaScript):
+Example:
 
 ```js
-await window.ttsEngineTools.call("speak", {"model":"indus-pocket","text":"Namaste! Your order has shipped.","voice":"inaya","format":"opus","seed":7,"delivery":"download"})
+await window.ttsEngineTools.call("speak", {"model":"onnx-community/Kokoro-82M-v1.0-ONNX","text":"Your order has shipped.","voice":"af_heart","format":"opus","seed":7,"delivery":"download"})
 ```
 
-Same call in URL mode: `/?tool=speak&model=indus-pocket&text=Namaste%21+Your+order+has+shipped.&voice=inaya&format=opus&seed=7&delivery=download`
+Same call in URL mode: `/?tool=speak&model=onnx-community%2FKokoro-82M-v1.0-ONNX&text=Your+order+has+shipped.&voice=af_heart&format=opus&seed=7&delivery=download`
 
-Result (values illustrative; the full output schema is registered with WebMCP and in `ttsEngineTools.list()`):
+Result (values illustrative):
 
 ```json
 {
   "ok": true,
-  "model": "indus-pocket",
-  "voice": "inaya",
+  "model": "onnx-community/Kokoro-82M-v1.0-ONNX",
+  "voice": "af_heart",
   "format": "opus",
   "mimeType": "audio/ogg; codecs=opus",
   "delivery": "download",
-  "filename": "indus-pocket-inaya-3f2a9c01b7de.opus",
-  "sha256": "3f2a9c01b7de...",
+  "filename": "onnx-community-kokoro-82m-v1.0-onnx-af_heart-3f2a9c01b7de.opus",
+  "sha256": "3f2a9c01b7de…",
   "bytes": 18342,
   "durationMs": 2480,
   "sampleRate": 24000,
@@ -226,6 +412,7 @@ Result (values illustrative; the full output schema is registered with WebMCP an
     "totalMs": 610,
     "firstAudioMs": 240,
     "loadMs": 0,
+    "reload": false,
     "callMs": 640
   }
 }
@@ -233,7 +420,7 @@ Result (values illustrative; the full output schema is registered with WebMCP an
 
 ### get_resources
 
-Report what the engine is costing the machine now: WebGPU and thread support, GPU bytes, WASM heap bytes, local storage per model, which models are loaded and on which tier, and whether a generation is running.
+Report what the engine costs the machine now: WebGPU and thread support, GPU bytes, WASM heap bytes, JS heap, local storage per model, which models are loaded on which tier, and whether a generation is running.
 
 Input schema:
 
@@ -245,7 +432,7 @@ Input schema:
 }
 ```
 
-Example (JavaScript):
+Example:
 
 ```js
 await window.ttsEngineTools.call("get_resources", {})
@@ -253,7 +440,7 @@ await window.ttsEngineTools.call("get_resources", {})
 
 Same call in URL mode: `/?tool=get_resources`
 
-Result (values illustrative; the full output schema is registered with WebMCP and in `ttsEngineTools.list()`):
+Result (values illustrative):
 
 ```json
 {
@@ -266,25 +453,28 @@ Result (values illustrative; the full output schema is registered with WebMCP an
       "threads": 4
     },
     "memory": {
-      "gpuBytes": 412000000,
-      "wasmHeapBytes": 67108864,
-      "jsHeapBytes": 21000000,
+      "gpuBytes": 180000000,
+      "wasmHeapBytes": 0,
+      "jsHeapBytes": 9000000,
       "agentBytes": null
     },
     "storage": {
-      "usedBytes": 123456789,
+      "usedBytes": 92000000,
       "quotaBytes": 60000000000,
       "perModel": {
-        "indus-pocket": 123456789
+        "onnx-community/Kokoro-82M-v1.0-ONNX": 92000000
       }
     },
     "loaded": [
       {
-        "model": "indus-pocket",
+        "model": "onnx-community/Kokoro-82M-v1.0-ONNX",
         "tier": "gpu",
-        "gpuBytes": 412000000,
+        "state": "loaded",
+        "gpuBytes": 180000000,
         "wasmHeapBytes": 0,
-        "idleMs": 1200
+        "idleMs": 1200,
+        "releaseAfterMs": 5000,
+        "loadMs": 140
       }
     ],
     "busy": false
@@ -294,7 +484,7 @@ Result (values illustrative; the full output schema is registered with WebMCP an
 
 ### unload_model
 
-Free all memory held for a model (GPU buffers, WASM heaps, workers). Files stay installed, so the next speak reloads it without downloading. Omit model to unload everything.
+Free all memory held for a model (GPU buffers, WASM heaps, workers). Its files stay installed, so the next speak reloads it without downloading. Omit model to unload everything.
 
 Input schema:
 
@@ -305,42 +495,42 @@ Input schema:
     "model": {
       "type": "string",
       "minLength": 1,
-      "description": "Model id to unload. Omit to unload all models."
+      "description": "Model id to unload; omit to unload all."
     }
   },
   "additionalProperties": false
 }
 ```
 
-Example (JavaScript):
+Example:
 
 ```js
-await window.ttsEngineTools.call("unload_model", {"model":"indus-pocket"})
+await window.ttsEngineTools.call("unload_model", {"model":"onnx-community/Kokoro-82M-v1.0-ONNX"})
 ```
 
-Same call in URL mode: `/?tool=unload_model&model=indus-pocket`
+Same call in URL mode: `/?tool=unload_model&model=onnx-community%2FKokoro-82M-v1.0-ONNX`
 
-Result (values illustrative; the full output schema is registered with WebMCP and in `ttsEngineTools.list()`):
+Result (values illustrative):
 
 ```json
 {
   "ok": true,
   "unloaded": [
-    "indus-pocket"
+    "onnx-community/Kokoro-82M-v1.0-ONNX"
   ],
   "freed": {
-    "gpuBytes": 412000000,
+    "gpuBytes": 180000000,
     "wasmHeapBytes": 0
   },
   "resources": {
-    "...": "as get_resources"
+    "…": "as get_resources"
   }
 }
 ```
 
 ### uninstall_model
 
-Unload a model and delete its downloaded files from local storage. The next speak with it downloads 100-200 MB again.
+Unload a model and delete its downloaded files from local storage. The next speak with it downloads it from Hugging Face again.
 
 Input schema:
 
@@ -351,7 +541,7 @@ Input schema:
     "model": {
       "type": "string",
       "minLength": 1,
-      "description": "Model id from list_models, e.g. \"indus-pocket\"."
+      "description": "Hugging Face repo id \"owner/name\" (optionally \"owner/name@revision\") or a https://huggingface.co/owner/name URL. list_models gives featured ids, e.g. \"onnx-community/Kokoro-82M-v1.0-ONNX\"."
     }
   },
   "required": [
@@ -361,47 +551,67 @@ Input schema:
 }
 ```
 
-Example (JavaScript):
+Example:
 
 ```js
-await window.ttsEngineTools.call("uninstall_model", {"model":"indus-pocket"})
+await window.ttsEngineTools.call("uninstall_model", {"model":"onnx-community/Kokoro-82M-v1.0-ONNX"})
 ```
 
-Same call in URL mode: `/?tool=uninstall_model&model=indus-pocket`
+Same call in URL mode: `/?tool=uninstall_model&model=onnx-community%2FKokoro-82M-v1.0-ONNX`
 
-Result (values illustrative; the full output schema is registered with WebMCP and in `ttsEngineTools.list()`):
+Result (values illustrative):
 
 ```json
 {
   "ok": true,
-  "model": "indus-pocket",
-  "freedStorageBytes": 123456789,
+  "model": "onnx-community/Kokoro-82M-v1.0-ONNX",
+  "freedStorageBytes": 92000000,
   "storageUsedBytes": 0
 }
 ```
 
-## Limits
+## Operating the interface (UI SDK bridge)
 
-- First use of a model downloads it (about 100-200 MB) and caches it in the origin's storage; later calls in the same browser profile start from the cache. A fresh profile pays the download again.
-- Tier: `gpu` needs WebGPU; without a GPU the slower CPU tier (`wasm` on WASM threads, or `stock` onnxruntime-web) is used. Check `activeTier` in list_models and `tier` in the speak result. A model with `activeTier: null` cannot run in this browser.
-- One generation at a time; concurrent speak calls queue.
-- Text up to 20000 characters per call; longer input is chunked internally.
-- Inline audio (base64) is the default only below 1000000 encoded bytes; above that the default is `download`. Pass `format: "opus"` for about 10x smaller files.
-- `delivery: "download"` saves into the browser's download directory. Browsers may ask the user to allow a site's second automatic download; headless automation (Playwright/CDP `Browser.setDownloadBehavior`) is not affected.
-- `delivery: "url"` returns a `blob:` URL that only this page can fetch, until it is closed.
+The page is built with UI SDK, so its controls are readable and operable by name. `snapshot()` lists them with their state and actions; `act({ steps: [{ ref, action, args }] })` runs steps in order. Buttons that start work (Look up, Install, Speak) return `"pending"` at once: read the outcome from the "Repo details" and "Speech result" entries of a later `snapshot()` (their `value.status` becomes `done` or `error`).
 
-## Verify a downloaded file
+Controls: "Repo id" (input), "Look up" (button), "Repo details" (read-only result), "Install" (button), "Download progress" (progress), "Add <model name>" (one-click install of a featured model), "Speech model", "Voice", "Audio format" (selects), "Seed" (input), "Text" (textarea), "Speak" (button), "Speech result" (read-only result: sha256, bytes, durationMs, sampleRate, tier, timings, filename), "Save audio" (button, downloads the file), "Unload <model name>", "Unload all", "Resources" (read-only). "Delete <model name>" needs a person.
 
-The speak result's `sha256` is the SHA-256 of the exact audio bytes, and the filename embeds its first 12 hex digits:
+Example: add a model by repo id, install it and speak:
 
-```sh
-shasum -a 256 indus-pocket-inaya-3f2a9c01b7de.opus   # macOS
-sha256sum indus-pocket-inaya-3f2a9c01b7de.opus      # Linux
-# the printed hash must equal the result's sha256
+```js
+await uiAgent.act({ steps: [{ ref: "Repo id", action: "setValue", args: ["onnx-community/Kokoro-82M-v1.0-ONNX"] }, { ref: "Look up", action: "press" }] })
+// wait until snapshot() shows "Repo details" with value.status "done" and value.model.runnable true
+await uiAgent.act({ steps: [{ ref: "Install", action: "press" }] })
+// wait until "Repo details" shows value.model.installed true
+await uiAgent.act({ steps: [{ ref: "Text", action: "setValue", args: ["Hello there."] }, { ref: "Speak", action: "press" }] })
+// read "Speech result" from snapshot(): value.status "done", value.sha256, value.durationMs …
 ```
 
-For inline audio, base64-decode `base64` and hash the bytes the same way. `bytes` is the byte length.
+## Limits
+
+- First use of a model downloads it from Hugging Face (tens to hundreds of MB, see `downloadBytes`) and caches it in this origin's storage. Later calls in the same browser profile start from the cache; a fresh profile downloads again.
+- Tier: `gpu` needs WebGPU. Without a GPU the slower CPU tier (`wasm` on WASM threads, or `stock` onnxruntime-web) runs instead. `activeTier` (resolve_model, list_models) and `tier` (speak) say which. `activeTier: null` means this browser cannot run the model.
+- One generation at a time; concurrent speak calls queue.
+- Memory: a model is released `5000` ms after its last request (its worker, GPU buffers and WASM heaps are freed), so an idle page costs almost nothing. The next call reloads it from local storage without downloading (about 0.15 s on `gpu`, about 1 s on `wasm`) and reports `timings.reload: true` with the time in `timings.loadMs`. `get_resources` lists such a model with `state: "released"`. Pass `releaseAfterMs` to speak or load_model to change it for that model (`0` keeps it loaded until unload_model). In URL mode a page runs one call, so speak frees the model before it reports `done` unless you pass `releaseAfterMs`; leaving a page always frees its models.
+- Multilingual models (e.g. Supertonic 3, 31 languages) take `language` (a BCP 47 code from the model's `languages`); without it the model detects the language.
+- Some well-known repos that ship only PyTorch weights resolve to an ONNX export of the same model (e.g. `hexgrad/Kokoro-82M` → `onnx-community/Kokoro-82M-v1.0-ONNX`); the result then has `resolvedFrom` and `aliasNote`.
+- Up to 20000 characters per speak call.
+- Inline base64 is the default only under 1000000 encoded bytes; above that the default is `download`. `format: "opus"` is about 10x smaller than wav.
+- `delivery: "url"` returns a `blob:` URL only this page can read, until it closes.
+- The page must be cross-origin isolated for WASM threads; the hosted site is.
+
+## Verify a file by sha256
+
+The speak result's `sha256` is the SHA-256 of the exact audio bytes, and the download filename embeds its first 12 hex digits.
+
+```sh
+shasum -a 256 <file>     # macOS
+sha256sum <file>         # Linux
+# the hash must equal the result's sha256; the file size must equal bytes
+```
+
+For inline audio, base64-decode `base64` and hash the bytes the same way.
 
 ## Licences
 
-Each model's licence and required attribution are in `list_models` (`license.name`, `license.url`, `license.attribution`). Generated audio is subject to the model's licence.
+Each model's licence and required attribution come from its model card: `license.name`, `license.url`, `license.attribution` in list_models and resolve_model. Generated audio is subject to that licence. Licences for files this site serves are in /licenses.json.

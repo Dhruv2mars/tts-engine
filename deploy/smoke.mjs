@@ -68,6 +68,49 @@ for (const [name, rel, want] of classes) {
   isolation('pack 404', p);
 }
 
+// ---- 1b. eSpeak NG (GPL-3.0): worker, WASM, data, licence and source, byte for byte as built (deploy.json espeak)
+if (info.espeak) {
+  const types = { js: /javascript/, wasm: /^application\/wasm$/, data: /^application\/octet-stream$/, gz: /^application\/(gzip|x-gzip)$/, sh: /^text\/plain/, patch: /^text\/plain/, json: /^application\/json/, '': /^text\/plain/ };
+  for (const f of info.espeak.files) {
+    const r = await get('/' + f.path + bust());
+    const buf = new Uint8Array(await r.arrayBuffer());
+    const h = (k) => r.headers.get(k) ?? '';
+    const ext = /\.([a-z]+)$/.exec(f.path)?.[1] ?? '';
+    const isSource = f.path.startsWith('vendor/espeak/source/') || f.path === 'vendor/espeak/COPYING';
+    check('espeak /' + f.path + ': 200 + sha256', r.status === 200 && buf.length === f.bytes && createHash('sha256').update(buf).digest('hex') === f.sha256 && (ext !== 'gz' || !h('content-encoding')), // a .tar.gz must arrive as the gzip file itself
+      { status: r.status, bytes: buf.length, want: f.bytes, encoding: h('content-encoding') || undefined });
+    isolation('espeak ' + f.path.split('/').pop(), r);
+    check('espeak /' + f.path + ': Content-Type', (types[ext] ?? /./).test(h('content-type')), h('content-type'));
+    check('espeak /' + f.path + ': Cache-Control', h('cache-control') === 'no-cache', h('cache-control'));
+    if (isSource) check('espeak /' + f.path + ': readable cross-origin', h('access-control-allow-origin') === '*' && h('cross-origin-resource-policy') === 'cross-origin', { acao: h('access-control-allow-origin'), corp: h('cross-origin-resource-policy') });
+  }
+  const lic = await (await get('/licenses.json' + bust())).json().catch(() => null);
+  const d = lic?.thirdParty?.find((t) => t.id === 'espeak-ng');
+  check('espeak: licenses.json says served, with its source', d?.served === true && d?.source?.sha256 && info.espeak.files.some((f) => '/' + f.path === d.source.tarball), d ? { served: d.served, tarball: d.source?.tarball } : 'missing');
+} else check('espeak: served', 'skip', 'this build serves no eSpeak NG');
+
+// ---- 1c. agent bridge CLI: /cli.mjs and /cli.tgz byte for byte as built, readable from anywhere, and the served
+// cli.mjs runs (--version) with this runtime
+if (info.cli) {
+  for (const f of [info.cli.mjs, info.cli.tgz]) {
+    const r = await get('/' + f.path + bust());
+    const buf = new Uint8Array(await r.arrayBuffer());
+    const h = (k) => r.headers.get(k) ?? '';
+    check('cli /' + f.path + ': 200 + sha256', r.status === 200 && buf.length === f.bytes && createHash('sha256').update(buf).digest('hex') === f.sha256, { status: r.status, bytes: buf.length, want: f.bytes });
+    check('cli /' + f.path + ': Content-Type', (f.path.endsWith('.mjs') ? /javascript/ : /^application\/gzip$/).test(h('content-type')), h('content-type'));
+    check('cli /' + f.path + ': readable cross-origin', h('access-control-allow-origin') === '*' && h('cross-origin-resource-policy') === 'cross-origin', { acao: h('access-control-allow-origin'), corp: h('cross-origin-resource-policy') });
+    isolation('cli ' + f.path, r);
+    if (f.path.endsWith('.mjs') && buf.length === f.bytes) {
+      await mkdir(join(ROOT, 'deploy/.tmp'), { recursive: true });
+      const tmp = join(ROOT, 'deploy/.tmp/cli-smoke.mjs');
+      await Bun.write(tmp, buf);
+      const run = Bun.spawnSync([process.execPath, tmp, '--version'], { stdout: 'pipe', stderr: 'pipe' });
+      await rm(tmp, { force: true });
+      check('cli /' + f.path + ': runs (--version)', run.exitCode === 0 && run.stdout.toString().trim() === info.cli.version, { exit: run.exitCode, out: run.stdout.toString().trim(), err: run.stderr.toString().slice(0, 200) || undefined });
+    }
+  }
+} else check('cli: /cli.mjs served', false, 'deploy.json has no cli entry (built before the agent bridge existed?)');
+
 // ---- 2. recipes and packs
 const listed = new Map();
 for (const rec of info.recipes) {
@@ -154,6 +197,20 @@ async function browser() {
     check('page: no failed requests', failed.length === 0, failed);
     for (const h of probe.hf) check('page: Hugging Face fetch ' + h.url.replace('https://huggingface.co/', ''), (h.status === 200 || h.status === 206) && h.bytes > 0 && !h.error, h);
     check('page: info', true, { webgpu: probe.webgpu, webmcp: probe.webmcp, ttsEngine: probe.ttsEngine, warnings: warnings.slice(0, 10) });
+    if (info.espeak) {
+      // eSpeak NG's worker starts under the live headers (COEP) and phonemises, by messages only (its own protocol)
+      const ph = await page.evaluate(async (url) => {
+        const w = new Worker(url);
+        try {
+          await new Promise((res, rej) => { w.onmessage = (e) => e.data === 'ready' && res(undefined); w.onerror = (e) => rej(new Error(e.message || 'worker error')); setTimeout(() => rej(new Error('timeout')), 20000); });
+          let id = 0;
+          const call = (method, ...args) => new Promise((res) => { const c = ++id; w.onmessage = (e) => e.data?.callback === c && res(e.data.result[0]); w.postMessage({ method, args, callback: c }); });
+          const v = await call('set_voice', 'gmw/en-US');
+          return { voice: v, ipa: (await call('synthesize_ipa', 'Hello world')).ipa };
+        } catch (err) { return { error: String(err?.message ?? err) }; } finally { w.terminate(); }
+      }, base + '/' + info.espeak.worker);
+      check('page: eSpeak NG worker phonemises', ph.voice === 0 && /h_ə_l_ˈoʊ w_ˈɜː_l_d/.test(ph.ipa ?? ''), ph);
+    }
   } catch (err) {
     check('page: browser run', false, String(err?.message ?? err).slice(0, 500));
   } finally {

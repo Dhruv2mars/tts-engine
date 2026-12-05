@@ -2,12 +2,16 @@
 // One model per worker. Loads the model's adapter (named by the registry), feeds it files from the local store, and
 // runs one request at a time. Encoding (WAV / Ogg Opus / raw PCM) and hashing happen here, off the page's thread.
 // Adapter contract (public/engine/adapters/<model>.js):
-//   export async function load(ctx) -> { sampleRate, speak({ text, voice, seed }) -> { audio: Float32Array, sampleRate, firstAudioMs? },
+//   export async function load(ctx) -> { sampleRate, speak({ text, voice, seed, language? }) -> { audio: Float32Array, sampleRate, firstAudioMs? },
 //                                       memory?() -> { wasmHeapBytes? } (heaps in workers the adapter owns), unload?() }
-//   ctx = { model, tier, options, files (TierFiles: bytes(path), chunks(path), size(path)), threads, baseUrl, crossOriginIsolated, onProgress(stage) }
+//   ctx = { model, tier, options, files (TierFiles: bytes(path), chunks(path), size(path), has(path)), threads, baseUrl, crossOriginIsolated, onProgress(stage) }
+//   Paths are the Hugging Face repo's own file paths (and a pack's file names); bytes() reads a whole file into one buffer,
+//   chunks() streams it through one reusable buffer of at most 16 MiB (use it for anything large that can be uploaded or
+//   parsed incrementally).
 import { wasmHeapBytes } from './wasm-mem.js';
 import { gpuBytes } from './gpu-mem.js';
 import { Store, TierFiles, sha256Hex } from '../host/store.js';
+import { Sha256 } from '../host/sha256.js';
 import { encodeWav, encodeOggOpus } from './audio.js';
 
 /** @type {any} */ let model = null;
@@ -32,9 +36,18 @@ self.onmessage = async ({ data }) => {
       if (model) throw new Error('this worker already holds a model');
       const store = await Store.open({ prefer: data.storage });
       const files = new TierFiles(store, data.tier);
-      if (data.verifyOnLoad) {
-        const readInto = store.readInto.bind(store);
-        store.readInto = async (sha, dest) => { await readInto(sha, dest); if ((await sha256Hex(dest)) !== sha) throw new Error('stored shard ' + sha.slice(0, 12) + ' is corrupt; reinstall the model'); return dest; };
+      if (data.verifyOnLoad) { // re-hash every sha256-named blob before the engine sees it (git-named small files: size only)
+        const buf = new Uint8Array(16 * 1024 * 1024);
+        for (const f of data.tier.files) for (const p of f.parts) {
+          const r = await store.reader(p.key);
+          try {
+            if (r.size !== p.bytes) throw new Error('stored file ' + f.path + ' has the wrong size; reinstall the model');
+            if (!/^[0-9a-f]{64}$/.test(p.key)) continue;
+            const h = new Sha256();
+            for (let at = 0; at < p.bytes;) { const n = Math.min(buf.length, p.bytes - at); h.update(await r.read(buf.subarray(0, n), at)); at += n; }
+            if (h.hex() !== p.key) throw new Error('stored file ' + f.path + ' is corrupt; reinstall the model');
+          } finally { r.close(); }
+        }
       }
       const adapter = await import(data.adapterUrl);
       const t0 = performance.now();
@@ -42,14 +55,14 @@ self.onmessage = async ({ data }) => {
         model: data.model, tier: data.tier.tier, options: data.tier.options ?? {}, files, threads: data.threads, baseUrl: data.baseUrl,
         crossOriginIsolated: self.crossOriginIsolated, onProgress: (/** @type {string} */ stage) => self.postMessage({ type: 'progress', stage }),
       });
-      reply({ sampleRate: model.sampleRate, loadMs: performance.now() - t0, readBytes: files.readBytes, gpuBytes: gpuBytes(), wasmHeapBytes: wasmHeapBytes() });
+      reply({ sampleRate: model.sampleRate, loadMs: performance.now() - t0, readBytes: files.readBytes, extraFetchBytes: model.extraFetchBytes ?? 0, gpuBytes: gpuBytes(), wasmHeapBytes: wasmHeapBytes() });
     } else if (data.op === 'speak') {
       if (!model) throw new Error('no model loaded');
       if (busy) throw new Error('worker busy');
       busy = true;
       try {
         const t0 = performance.now();
-        const r = await model.speak({ text: data.text, voice: data.voice, seed: data.seed });
+        const r = await model.speak({ text: data.text, voice: data.voice, seed: data.seed, ...(data.language ? { language: data.language } : {}) });
         const genMs = performance.now() - t0;
         const audio = /** @type {Float32Array} */ (r.audio), sr = r.sampleRate ?? model.sampleRate;
         if (!(audio instanceof Float32Array) || !audio.length) throw new Error('engine returned no audio');
