@@ -39,7 +39,8 @@ export async function launch({ webgpu = true, profile: keep } = {}) {
   let context;
   try {
     await mkdir(profile, { recursive: true });
-    context = await chromium.launchPersistentContext(profile, { executablePath: HELIUM, headless: true, args, env: { ...process.env, TMPDIR: OUT } });
+    // signals are ours (owned.mjs): Playwright's own SIGINT handler would exit before our cleanup finishes
+    context = await chromium.launchPersistentContext(profile, { executablePath: HELIUM, headless: true, args, env: { ...process.env, TMPDIR: OUT }, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false });
   } catch (e) { await dispose(); throw e; }
   const close = own(browserPid(profile), async () => { try { await context.close(); } finally { await dispose(); } });
   // A fresh Helium reloads its first tab ~2 s after start when a cross-site request is in flight (seen with and without

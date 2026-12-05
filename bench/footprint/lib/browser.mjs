@@ -43,17 +43,19 @@ export async function launch({ gpu = true, extraArgs = [], seed = null } = {}) {
     '--disable-extensions', '--disable-component-extensions-with-background-pages', ...extraArgs,
     ...(gpu ? ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist'] : ['--disable-gpu'])];
   let context;
-  try { context = await chromium.launchPersistentContext(profile, { executablePath: helium, headless: true, args, env: { ...process.env, TMPDIR: TMP } }); }
+  // signals are ours (tools/lib/owned.mjs): Playwright's own SIGINT handler would exit before our cleanup finishes
+  try { context = await chromium.launchPersistentContext(profile, { executablePath: helium, headless: true, args, env: { ...process.env, TMPDIR: TMP }, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }); }
   catch (e) { await rm(profile, { recursive: true, force: true }); throw e; }
   let cdp;
   const pid = browserPid(profile);
-  const close = own(pid, async () => {
-    try { cdp?.close(); await context.close(); }
-    finally {
+  const dispose = own(pid, async () => { try { cdp?.close(); await context.close(); } finally { await rm(profile, { recursive: true, force: true }); } });
+  // the normal end: only it saves the seed (a failed start or a run stopped by a signal must not)
+  const close = async () => {
+    try {
+      cdp?.close(); await context.close();
       if (seed && !seeded) { try { execFileSync('cp', ['-cR', profile, seed]); } catch { /* best effort */ } }
-      await rm(profile, { recursive: true, force: true });
-    }
-  });
+    } finally { await dispose(); }
+  };
   try {
     if (!pid) throw new Error('could not identify the Helium process');
     cdp = await connectCdp(port);
@@ -64,5 +66,5 @@ export async function launch({ gpu = true, extraArgs = [], seed = null } = {}) {
     page.on('console', (m) => { if (['error', 'warning'].includes(m.type()) && messages.length < 40) messages.push(m.text().slice(0, 300)); });
     page.on('pageerror', (e) => { if (messages.length < 40) messages.push('pageerror: ' + e.message.slice(0, 300)); });
     return { context, page, pid, cdp, messages, profile, close, args };
-  } catch (e) { await close(); throw e; }
+  } catch (e) { await dispose(); throw e; }
 }

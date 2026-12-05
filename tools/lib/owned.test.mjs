@@ -5,7 +5,7 @@
 // with every descendant they start recorded while they run.
 import { test, expect, afterEach, afterAll, describe } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync, chmodSync, rmSync, mkdirSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, chmodSync, rmSync, mkdirSync, symlinkSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { alive, lockProfile, portHolder } from './owned.mjs';
@@ -154,11 +154,13 @@ describe.skipIf(!hasHelium || !footprintReady)('bench/footprint/run.mjs', () => 
     expect(await leftovers(h)).toEqual([]);
   }, 60000);
 
-  test('3. SIGTERM mid-run: exits 143, server, sampler and browser gone', async () => {
+  for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130]]) test('3. ' + sig + ' mid-run: exits ' + code + ', server, sampler, browser and temporary profile gone', async () => {
+    const before = new Set(readdirSync(join(ROOT, 'bench/footprint/.tmp')).filter((n) => n.startsWith('helium-')));
     const h = run(argv, env);
-    await h.waitFor((x) => [...x.seen.values()].some((c) => c.includes('.bin/tree')), 60000);
-    h.p.kill('SIGTERM');
-    expect(await h.code).toBe(143);
+    await h.waitFor((x) => [...x.seen.values()].some((c) => /\.bin\/tree \d+ \d+$/.test(c)), 60000); // the running sampler, not its clang build
+    h.p.kill(sig);
+    expect(await h.code).toBe(code);
     expect(await leftovers(h)).toEqual([]);
+    expect(readdirSync(join(ROOT, 'bench/footprint/.tmp')).filter((n) => n.startsWith('helium-') && !before.has(n))).toEqual([]);
   }, 90000);
 });

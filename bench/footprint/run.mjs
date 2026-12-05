@@ -41,7 +41,7 @@ async function runOnce(rep) {
   const watchdog = setTimeout(async () => { // a hung page or CDP call: record what we have and leave
     rec.error = 'watchdog: run exceeded ' + maxMs / 60000 + ' min'; log(rec.error);
     try { process.kill(b.pid, 'SIGKILL'); } catch {}
-    try { s.stop(); summarize(rec); await appendFile(HERE + 'results.jsonl', JSON.stringify(rec) + '\n'); await server.stop(); } finally { process.exit(3); }
+    try { s.stop(); summarize(rec); await appendFile(HERE + 'results.jsonl', JSON.stringify(rec) + '\n'); await cleanup(); } finally { process.exit(3); }
   }, maxMs);
   try {
     const page = b.page;
