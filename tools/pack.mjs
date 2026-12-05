@@ -1,13 +1,13 @@
 #!/usr/bin/env bun
 // Builds the accelerated packs and the recipe index.
-//  1. artifacts/packs/<pack-id>/<sha256>: content-addressed shards (<= 24 MiB) of the DERIVED files a recipe's gpu/wasm
-//     tiers run (re-exported graphs, packed int8 weights). Original Hugging Face files are never packed: the browser gets
+//  1. artifacts/packs/<pack-id>/<sha256>: content-addressed shards (<= 24 MiB) of the DERIVED files a recipe's gpu
+//     tier runs (packed int8 weights). Original Hugging Face files are never packed: the browser gets
 //     those from Hugging Face. pack-id = <name>-<12 hex of the sha256 over its shard list>, so a pack never changes.
 //  2. the "packs" section of each public/recipes/<name>.json (file -> shards with sha256).
 //  3. public/recipes/index.json: recipe list, pack base URL, runtime file groups, and each adapter's static module graph
 //     (what the host caches for offline use).
 // Deletes artifact directories no recipe uses, so the deploy never publishes stale packs.
-// Usage: bun tools/pack.mjs [--models=<dir with inaya-gpu/ and inaya-v2/>] [--check] [--offline]
+// Usage: bun tools/pack.mjs [--models=<dir with inaya-gpu/>] [--check] [--offline]
 //   --models (or env PACK_MODELS): where the derived pack sources live (the research prototype's models/ output). Without
 //   it, packs are not rebuilt: the recipes' existing "packs" sections are kept and their shards checked on disk.
 //   --check: verify only, write nothing. --offline: skip the Hub lock refresh.
@@ -33,9 +33,6 @@ const PACKS_SRC = {
   'indus-pocket-gpu': { basedOn: 'sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8@c97aa3318cda8c1578cd4c38e96ac75d3c57094d',
     how: 'WebGPU weight pack: loop + Mimi weights repacked as int8/fp32 tensors for the WGSL kernels, and the text embedding LUT (prototype tools, models/inaya-gpu).',
     files: ['loop.json', 'loop.bin', 'text-lut.bin', 'mimi.json', 'mimi.bin'].map((f) => [f, 'inaya-gpu/' + f]) },
-  'indus-pocket-wasm': { basedOn: 'sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8@c97aa3318cda8c1578cd4c38e96ac75d3c57094d',
-    how: 'Batched re-export of the four graphs (lanes, cached KV, int8 weight-only main graph) for the WASM-threads engine (models/inaya-v2).',
-    files: ['text_conditioner.onnx', 'flow_main_weight_int8.onnx', 'flow_one_step.onnx', 'mimi_decoder.onnx'].map((f) => [f, 'inaya-v2/' + f]) },
 };
 
 /** Runtime file groups a recipe tier names (served by this app, vendored by tools/vendor.mjs). */

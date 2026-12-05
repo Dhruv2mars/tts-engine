@@ -6,11 +6,12 @@ against the Hub's hashes, and runs them on WebGPU or WASM. Nothing is inferred o
 original model files; it serves only code, recipes and accelerated packs (derived files, each shard <= 24 MiB).
 
 The page exposes `window.ttsEngine` (`TtsHost`, see `src/contract.d.ts`), created by `createHost()` in
-`public/host/host.js`.
+`public/host/host.js`, and `window.ttsEngineTools` (the agent tools in `src/agent/tools.ts`; `/?ui=0` skips the UI).
+`/llms.txt` and `/agents.md` are generated from those tools by the build (`vite.config.ts`), never committed.
 
 ## For agents with a shell or an MCP client
 
-Coding agents (Claude Code, Codex, ...) rarely have a browser with WebMCP, so `cli/tts-engine.mjs` bridges the gap: it
+Coding agents (Claude Code, Codex, ...) usually have no browser of their own, so `cli/tts-engine.mjs` bridges the gap: it
 starts a local headless Chromium-family browser (Helium, Chrome, Chromium, Edge or Brave; `--browser` /
 `TTS_ENGINE_BROWSER` to choose), opens the site in it and calls `window.ttsEngineTools` over the DevTools protocol. The
 model still runs in that browser on the agent's machine. One file, no dependencies, Bun or Node 22+; the site serves it
@@ -26,7 +27,7 @@ as `/cli.mjs` and as an npm tarball `/cli.tgz` (built by `deploy/build.mjs`).
 A model whose licence restricts use (Supertonic 3, OpenRAIL-M) needs `--accept-license` (tools: `accept_license: true`)
 for its first download; without it the call fails with `license_required` and a summary of the restrictions. The answer
 is remembered in the browser profile, shared with the page's own licence panel. Ctrl-C or `--timeout` cancels the call in
-the page; a cancelled download resumes on the next call. Many calls belong here (one warm page), not in URL mode.
+the page; a cancelled download resumes on the next call. Many calls belong here (one warm page).
 
 MCP (stdio): `tts-engine mcp` serves the site's tools, read from `ttsEngineTools.list()` at startup; `speak` writes the
 file and returns its path, plus an audio content block when it is 1 MB or less.
@@ -44,7 +45,7 @@ or in `~/.codex/config.toml`:
 The browser profile (models cached in OPFS) is `~/.cache/tts-engine/profile` (`$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on
 Windows; `--home` to move it). The browser stays up in the background and exits after 5 idle minutes (`--idle`), so
 repeated calls are warm; the MCP server holds it for its session; `--no-daemon` closes it after each call and
-`tts-engine stop` closes it now. `--no-gpu` forces the WASM tier (separate profile, `profile-nogpu`). `--url` points it
+`tts-engine stop` closes it now. `--no-gpu` forces the CPU tier (separate profile, `profile-nogpu`). `--url` points it
 at another deployment or a local server. Test: `bun cli/test.mjs [baseUrl]` (headless Helium; without a URL it builds
 and serves the current tree).
 
@@ -56,6 +57,8 @@ and serves the current tree).
                             # also rebuilds the accelerated packs -> artifacts/packs/ (git-ignored) from their sources
     bun server.mjs          # dev server (COOP/COEP), until the Vite dev server replaces it
     bun tools/selftest.mjs  # headless Helium: every recipe on every tier, two generic repos, WebGPU on and off
+    bun run build           # Vite: the app + public/ + generated /llms.txt, /agents.md -> dist/
+    bun bench/agent-e2e/run.mjs   # agent e2e (UI SDK bridge, JS API) on the built site, GPU on and off
 
 ## How a repo becomes runnable
 
@@ -63,14 +66,14 @@ and serves the current tree).
 
 | support | when | tiers |
 |---|---|---|
-| `recipe` | `public/recipes/<name>.json` matches the repo id | as listed: `gpu` (our WebGPU runtime), `wasm` (our WASM-threads engine), `stock` (unmodified onnxruntime-web) |
-| `generic` | no recipe, and Transformers.js runs the architecture (vits / MMS-TTS, speecht5, supertonic) from ONNX files | `stock` |
-| `unsupported` | gated repo, no ONNX files, unknown architecture, music model | none; `unsupportedReason` says what to do |
+| `recipe` | `public/recipes/<name>.json` matches the repo id | as listed: `gpu` (our WebGPU runtime), `stock` (unmodified onnxruntime-web) |
+| `generic` | no recipe, and Transformers.js runs the architecture (vits / MMS-TTS, supertonic) from ONNX files | `stock` |
+| `unsupported` | gated repo, no ONNX files, unknown architecture, SpeechT5 (Transformers.js 4.3.2 cannot generate with it), music model | none; `unsupportedReason` says what to do |
 
 A repo (or revision) that does not exist, or is private, rejects with an error whose `code` is `unknown_model`.
 
-The active tier is the first one the browser supports: WebGPU adapter + device -> `gpu`; cross-origin isolated with
-threads -> `wasm`; else `stock`. If a pack is unreachable, install falls back to the next tier and says so (state event
+The active tier is the first one in the recipe the browser supports: WebGPU adapter + device -> `gpu`; else `stock`
+(on WASM threads when the page is cross-origin isolated). If a pack is unreachable, install falls back to the next tier and says so (state event
 detail and `ModelInfo.tierNote`).
 
 Installed models are pinned to the commit sha they were installed at. A ref without a revision uses the recipe's tested
@@ -78,8 +81,8 @@ revision (recipes) or the repo's current commit (generic).
 
 ## Adding a model
 
-**Nothing to do** if the repo is an ONNX export Transformers.js can run (`config.json` `model_type` vits, speecht5 or
-supertonic, with `onnx/model*.onnx` etc.): `resolve('owner/name')` reports `generic` and it installs and speaks.
+**Nothing to do** if the repo is an ONNX export Transformers.js can run (`config.json` `model_type` vits or supertonic,
+with `onnx/model*.onnx` etc.): `resolve('owner/name')` reports `generic` and it installs and speaks.
 
 **A recipe + an adapter** for anything else (or to add accelerated tiers):
 
@@ -118,10 +121,11 @@ other revisions do not get its tiers.
 
 - Files stream from the network into OPFS in a worker (`public/host/install-worker.js`), hashed as they arrive (sha256
   for LFS files and pack shards, git blob id for small files); an interrupted download resumes with an HTTP range.
-  Blobs are content-addressed, so files shared by tiers or models are stored once. Cache Storage is the fallback.
+  Blobs are content-addressed, so files shared by tiers or models are stored once. OPFS only: a browser without OPFS
+  (or without its sync access handles in workers) gets a clear error.
 - One worker per loaded model; `unload()` destroys GPU devices and terminates the worker (WASM heaps go with it).
-  Models unload after `idleUnloadMs` (default 5 s) without requests; the next `speak()` reloads (gpu tier ~0.2 s, reported
-  in `timings.loadMs`).
+  A model is released `releaseAfterMs` (default 5 s; per model with `SpeakRequest.releaseAfterMs`) after its last request;
+  the next `speak()` reloads it (gpu tier ~0.2 s, reported in `timings.loadMs` with `timings.reload`).
 - `resources()`: GPU bytes (every buffer the worker created), WASM heaps, JS heap, storage per model, in milliseconds;
   `resources({ detail: 'full' })` adds `measureUserAgentSpecificMemory` (seconds).
 - `install(ref, { signal, onProgress })` is cancellable: the download stops once every caller waiting for it has aborted
@@ -135,5 +139,9 @@ other revisions do not get its tiers.
 | `public/engine/host-worker.js`, `adapters/` | per-model worker and recipe adapters |
 | `public/engine/generic/` | generic loader: planner (`plan.js`), Transformers.js adapter, ONNX seeding |
 | `public/recipes/` | recipes and the generated index |
-| `tools/` | `vendor.mjs`, `pack.mjs`, `selftest.mjs`, `parity.mjs` (gpu tier vs the research prototype: `--proto=<dir>`) |
+| `src/` | page entry (`boot.ts`), agent tools and generated docs (`agent/`), UI (`ui/`), `contract.d.ts` |
+| `cli/` | agent bridge CLI / MCP server and its test |
+| `bench/agent-e2e/` | agent end-to-end test (`run.mjs`) and idle page footprint (`heap.mjs`) |
+| `deploy/` | Cloudflare Worker build, deploy, smoke test (`deploy/NOTES.md`) |
+| `tools/` | `vendor.mjs`, `pack.mjs`, `selftest.mjs`, `espeak/` (eSpeak NG build and GPL source) |
 | `docs/isolation-notes.md` | COOP/COEP and Hugging Face CORS findings, headers the app needs |

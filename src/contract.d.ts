@@ -1,6 +1,6 @@
 // tts-engine: the one interface between the engine host, the UI and the agent layer.
 // The host implements TtsHost and exposes it as `window.ttsEngine`.
-// The UI and the WebMCP tools are thin callers of this interface and nothing else.
+// The UI and the agent tools are thin callers of this interface and nothing else.
 // Change this file only by agreement: three agents build against it in parallel.
 
 /** How a model is executed. A model may offer several; the host picks the best the browser supports. */
@@ -73,8 +73,6 @@ export interface ResourcesOptions {
   /** fast (default): returns in milliseconds; memory.agentBytes is null. full: also waits for
    *  performance.measureUserAgentSpecificMemory(), which can take several seconds (up to 8). */
   detail?: 'fast' | 'full';
-  /** Old switch: true is detail 'full'. */
-  agentMemory?: boolean;
 }
 
 export interface LoadOptions {
@@ -136,8 +134,8 @@ export interface TtsHost {
   /** Look up any Hugging Face repo (metadata only, no weights): can we run it, on which tier, how big, what licence. */
   resolve(ref: ModelRef): Promise<ModelInfo>;
   /** Download and verify every file for the model's active tier into local storage. Idempotent, resumable, cancellable
-   *  (options.signal; rejects with an AbortError). The second argument may also be an onProgress function. */
-  install(modelId: string, options?: InstallOptions | ((p: InstallProgress) => void)): Promise<void>;
+   *  (options.signal; rejects with an AbortError). */
+  install(modelId: string, options?: InstallOptions): Promise<void>;
   uninstall(modelId: string): Promise<void>;
   /** Bring an installed model into memory. speak() calls this itself; exposed so callers can pre-warm. */
   load(modelId: string, options?: LoadOptions): Promise<void>;

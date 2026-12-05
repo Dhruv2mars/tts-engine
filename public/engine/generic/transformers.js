@@ -11,14 +11,13 @@ const HF = 'https://huggingface.co/';
 export async function load(ctx) {
   const vendor = new URL('vendor/transformers/', ctx.baseUrl).href;
   const T = await import(vendor + 'transformers.min.js');
-  const { env, pipeline, AutoModel, Tensor, random } = T;
+  const { env, pipeline, random } = T;
   const o = ctx.options;
   let extraFetchBytes = 0;
   /** graphs that sample noise inside the graph (VITS): re-created per request with the request's seed baked in */
   /** @type {{ path: string, session: string, seed: number, fresh: boolean } | null} */ let seeded = null;
-  /** repo-relative path of each repo a model reads -> local file path in ctx.files */
-  const repos = new Map([[o.repo, { prefix: '', paths: new Set(o.paths) }]]);
-  if (o.extra?.vocoder) repos.set(o.extra.vocoder.repo, { prefix: o.extra.vocoder.repo + '/', paths: new Set(o.extra.vocoder.paths) });
+  /** every file in the repo (a request for anything else is answered 404 at once) */
+  const paths = new Set(o.paths);
 
   /** @param {string} path */
   const stream = (path) => {
@@ -31,20 +30,16 @@ export async function load(ctx) {
   env.fetch = async (/** @type {any} */ input, /** @type {any} */ init) => {
     const url = String(input?.url ?? input);
     if (url.startsWith(HF)) {
-      const m = /^https:\/\/huggingface\.co\/(?:(datasets)\/)?([^/]+\/[^/]+)\/resolve\/[^/]+\/(.+)$/.exec(url.split('?')[0]);
-      if (m) {
-        const [, ds, repo, enc] = m, path = decodeURIComponent(enc);
-        if (ds) { const local = 'datasets/' + repo + '/' + path; if (ctx.files.has(local)) return stream(local); }
-        const r = repos.get(repo);
-        if (r) {
-          if (!r.prefix && o.arch === 'vits' && path.endsWith('.onnx') && ctx.files.has(path)) { // whole graph needed to seed it
-            const b = await ctx.files.bytes(path);
-            if (randomNodes(b)) { seeded = { path, session: 'model', seed: 0, fresh: true }; return new Response(withSeed(b, 0)); }
-            return new Response(b);
-          }
-          if (ctx.files.has(r.prefix + path)) return stream(r.prefix + path);
-          if (!r.paths.has(path)) return new Response('not in repo', { status: 404 });
+      const m = /^https:\/\/huggingface\.co\/([^/]+\/[^/]+)\/resolve\/[^/]+\/(.+)$/.exec(url.split('?')[0]);
+      if (m && m[1] === o.repo) {
+        const path = decodeURIComponent(m[2]);
+        if (o.arch === 'vits' && path.endsWith('.onnx') && ctx.files.has(path)) { // whole graph needed to seed it
+          const b = await ctx.files.bytes(path);
+          if (randomNodes(b)) { seeded = { path, session: 'model', seed: 0, fresh: true }; return new Response(withSeed(b, 0)); }
+          return new Response(b);
         }
+        if (ctx.files.has(path)) return stream(path);
+        if (!paths.has(path)) return new Response('not in repo', { status: 404 });
       }
     }
     const res = await fetch(url, { ...init, credentials: 'omit', referrerPolicy: 'no-referrer' }); // outside the plan: count it
@@ -63,15 +58,13 @@ export async function load(ctx) {
   const opts = { revision: o.revision, dtype: o.dtype, device: 'wasm', session_options: { graphOptimizationLevel: 'all' } };
   ctx.onProgress('creating ONNX Runtime sessions (Transformers.js)');
   const tts = await pipeline('text-to-speech', o.repo, opts);
-  let vocoder = null;
-  if (o.extra?.vocoder) { vocoder = await AutoModel.from_pretrained(o.extra.vocoder.repo, { ...opts, revision: o.extra.vocoder.revision }); tts.vocoder = vocoder; }
   /** @type {Map<string, Float32Array>} */ const embeddings = new Map();
   /** @param {string} path */
   const embedding = async (path) => {
     if (!embeddings.has(path)) { const b = await ctx.files.bytes(path); embeddings.set(path, new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4)); }
     return embeddings.get(path);
   };
-  const sampleRate = tts.model.config.sampling_rate ?? vocoder?.config?.sampling_rate ?? 16000;
+  const sampleRate = tts.model.config.sampling_rate ?? 16000;
   return {
     sampleRate,
     get extraFetchBytes() { return extraFetchBytes; },
@@ -89,20 +82,11 @@ export async function load(ctx) {
       }
       if (seeded) seeded.fresh = false;
       /** @type {any} */ const call = {};
-      if (o.arch === 'speecht5') call.speaker_embeddings = await embedding(o.extra.embeddings);
       if (o.arch === 'supertonic') call.speaker_embeddings = await embedding('voices/' + voice + '.bin');
       const t0 = performance.now();
-      if (o.arch === 'speecht5') {
-        // Transformers.js 4.3.2's text-to-audio pipeline treats the task as text-only, loads no processor and so routes
-        // SpeechT5 to the waveform path (wrong graph inputs). Run the spectrogram path it would have taken.
-        const { input_ids } = tts.tokenizer(text, { padding: true, truncation: true });
-        const emb = call.speaker_embeddings;
-        const { waveform } = await tts.model.generate_speech(input_ids, new Tensor('float32', emb, [1, emb.length]), { vocoder });
-        return { audio: /** @type {Float32Array} */ (waveform.data), sampleRate, firstAudioMs: performance.now() - t0 };
-      }
       const out = await tts(text, call);
       return { audio: out.audio, sampleRate: out.sampling_rate ?? sampleRate, firstAudioMs: performance.now() - t0 };
     },
-    async unload() { await tts.dispose?.(); await vocoder?.dispose?.(); embeddings.clear(); },
+    async unload() { await tts.dispose?.(); embeddings.clear(); },
   };
 }

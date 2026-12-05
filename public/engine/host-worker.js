@@ -34,7 +34,7 @@ self.onmessage = async ({ data }) => {
   try {
     if (data.op === 'load') {
       if (model) throw new Error('this worker already holds a model');
-      const store = await Store.open({ prefer: data.storage });
+      const store = await Store.open();
       const files = new TierFiles(store, data.tier);
       if (data.verifyOnLoad) { // re-hash every sha256-named blob before the engine sees it (git-named small files: size only)
         const buf = new Uint8Array(16 * 1024 * 1024);

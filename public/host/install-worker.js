@@ -2,7 +2,7 @@
 // Download worker (one per install, terminated when it ends). Streams each file from its URL straight into the local
 // store, hashing as bytes arrive, so no file is ever whole in memory. Resumes an interrupted file with an HTTP range
 // request from what was flushed to disk. A file is committed under its key only once its size and hash check out.
-// in:  { op: 'install', files: [{ key, bytes, url, sha256?, gitOid? }], storage, concurrency }  |  { op: 'abort' } (cancel:
+// in:  { op: 'install', files: [{ key, bytes, url, sha256?, gitOid? }], concurrency }  |  { op: 'abort' } (cancel:
 //      fetches stop, every open file is closed with what it has, partial files stay for a resume, then an AbortError)
 // out: { type: 'progress', key, loaded } (bytes of that file on disk so far)  |  { type: 'file', key, fetched, resumedFrom }
 //      { type: 'done' }  |  { type: 'error', key, message, status, network }
@@ -85,26 +85,9 @@ async function attemptOne(f, store) {
 
 /** @param {Store} store @param {string} key */
 async function partReader(store, key) {
-  if (store.kind === 'opfs') {
-    const fh = await store.blobs.getFileHandle(key + '.part');
-    const h = await fh.createSyncAccessHandle();
-    return { read: async (/** @type {Uint8Array} */ d, /** @type {number} */ at) => { let o = 0; while (o < d.length) { const n = h.read(d.subarray(o), { at: at + o }); if (n <= 0) throw new Error('short read'); o += n; } return d; }, close: () => h.close() };
-  }
-  // Cache Storage: segments 0..n of the partial blob
-  const c = await caches.open('tts-engine-store'), SEG = 8 * 1024 * 1024;
-  return {
-    read: async (/** @type {Uint8Array} */ d, /** @type {number} */ at) => {
-      let o = 0;
-      while (o < d.length) {
-        const pos = at + o, seg = Math.floor(pos / SEG), r = await c.match('/__tts-store/blobs/' + key + '/' + seg);
-        if (!r) throw new Error('segment missing');
-        const b = new Uint8Array(await r.arrayBuffer()), s = pos - seg * SEG, take = Math.min(b.length - s, d.length - o);
-        d.set(b.subarray(s, s + take), o); o += take;
-      }
-      return d;
-    },
-    close: () => {},
-  };
+  const fh = await store.blobs.getFileHandle(key + '.part');
+  const h = await fh.createSyncAccessHandle();
+  return { read: async (/** @type {Uint8Array} */ d, /** @type {number} */ at) => { let o = 0; while (o < d.length) { const n = h.read(d.subarray(o), { at: at + o }); if (n <= 0) throw new Error('short read'); o += n; } return d; }, close: () => h.close() };
 }
 
 self.onmessage = async ({ data }) => {
@@ -112,7 +95,7 @@ self.onmessage = async ({ data }) => {
   if (data.op !== 'install') return;
   let current = '';
   try {
-    const store = await Store.open({ prefer: data.storage });
+    const store = await Store.open();
     const queue = [...data.files];
     const run = async () => { while (queue.length && !ctl.signal.aborted) { const f = queue.shift(); current = f.key; await one(f, store); } };
     // fail fast: one failed file stops the others (the host decides whether to fall back to another tier)

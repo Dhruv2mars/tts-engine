@@ -17,9 +17,10 @@ async function fixtures() {
 const T = join(ROOT, 'deploy/.tmp/fixture'), DIST = join(T, 'dist'), PACKS = join(T, 'packs');
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 await rm(T, { recursive: true, force: true });
-await cp(join(ROOT, 'deploy/interim'), DIST, { recursive: true });
 await mkdir(join(DIST, 'assets'), { recursive: true });
-await writeFile(join(DIST, 'assets/app-Bx3k9QzA.js'), 'export const x = 1;\n');
+// a page that boots like the app as far as the smoke test looks: it exposes window.ttsEngine
+await writeFile(join(DIST, 'index.html'), '<!doctype html>\n<meta charset="utf-8">\n<link rel="icon" href="data:,">\n<title>tts-engine fixture</title>\n<script type="module" src="/assets/app-Bx3k9QzA.js"></script>\n');
+await writeFile(join(DIST, 'assets/app-Bx3k9QzA.js'), 'window.ttsEngine = { version: "fixture" };\n');
 await mkdir(join(DIST, 'vendor/ort'), { recursive: true });
 await writeFile(join(DIST, 'vendor/ort/ort.wasm.min.mjs'), 'export default 1;\n');
 await writeFile(join(DIST, 'vendor/ort/ort-wasm-simd-threaded.wasm'), Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]));

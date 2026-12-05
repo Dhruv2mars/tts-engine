@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, writeFileSync, createReadStream } from 'node:fs';
+import { existsSync, readFileSync, statSync, createReadStream } from 'node:fs';
 import { join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
@@ -22,17 +22,26 @@ const isolation: Record<string, string> = process.env.NOISO ? {} : {
 };
 
 // /llms.txt and /agents.md are generated from the tool definitions, so they cannot drift from the schemas. The shell/MCP
-// bridge section (cli/docs.mjs) goes in front of "How to call it", with the deploy URL in its commands.
+// bridge section (cli/docs.mjs) goes in front of "How to call it", with the deploy URL in its commands. The build emits
+// them into dist/; the dev server renders them per request. They are never written into the source tree.
 const siteUrl: string = JSON.parse(readFileSync(join(root, 'deploy/config.json'), 'utf8')).url;
 export const siteDocs = (kind: 'llms' | 'agents') => withCliDocs(renderDocs(kind), siteUrl);
+const DOCS = { 'llms.txt': 'llms', 'agents.md': 'agents' } as const;
 function agentDocs(): Plugin {
-  const sync = () => {
-    for (const [file, kind] of [['public/llms.txt', 'llms'], ['public/agents.md', 'agents']] as const) {
-      const path = join(root, file), text = siteDocs(kind);
-      if (!existsSync(path) || readFileSync(path, 'utf8') !== text) writeFileSync(path, text);
-    }
+  return {
+    name: 'agent-docs',
+    generateBundle() {
+      for (const [fileName, kind] of Object.entries(DOCS)) this.emitFile({ type: 'asset', fileName, source: siteDocs(kind) });
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const kind = DOCS[(req.url ?? '').split('?')[0].slice(1) as keyof typeof DOCS];
+        if (!kind) return next();
+        res.setHeader('Content-Type', kind === 'llms' ? 'text/plain; charset=utf-8' : 'text/markdown; charset=utf-8');
+        res.end(siteDocs(kind));
+      });
+    },
   };
-  return { name: 'agent-docs', configResolved: sync, handleHotUpdate: ({ file }) => { if (file.includes('/src/agent/') || file.endsWith('/src/ui/labels.ts') || file.endsWith('/cli/docs.mjs')) sync(); } };
 }
 
 // Local only (dev and preview): serve /packs/* from artifacts/packs/. Production serves them from the Worker.

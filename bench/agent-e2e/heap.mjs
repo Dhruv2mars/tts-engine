@@ -1,13 +1,12 @@
-// Idle footprint of the page: JS heap after GC and the JS/CSS bytes it fetched, for the full UI and the agent-only modes.
-// Usage: bun bench/agent-e2e/heap.mjs [baseUrl] [--mock]   (no baseUrl: builds nothing, serves dist/ with vite preview)
+// Idle footprint of the page: JS heap after GC and the JS/CSS bytes it fetched, for the full UI and the agent-only mode.
+// Usage: bun bench/agent-e2e/heap.mjs [baseUrl]   (no baseUrl: builds nothing, serves dist/ with vite preview)
 import { launch, startServer } from './lib.mjs';
 
 const argv = process.argv.slice(2);
-const mock = argv.includes('--mock');
 let base = argv.find((a) => !a.startsWith('--'));
 const server = base ? null : await startServer('bunx', ['vite', 'preview', '--port', String(20000 + Math.floor(Math.random() * 20000)), '--strictPort', '--host', '127.0.0.1']);
 base = (base ?? server.url).replace(/\/$/, '');
-const modes = { 'UI (/)': '/', 'agent-only (/?ui=0)': '/?ui=0', 'URL mode (/?tool=list_models)': '/?tool=list_models' };
+const modes = { 'UI (/)': '/', 'agent-only (/?ui=0)': '/?ui=0' };
 const rows = [];
 try {
   for (const [name, path] of Object.entries(modes)) {
@@ -26,8 +25,8 @@ try {
       const errors = [];
       page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text().slice(0, 200)); });
       page.on('pageerror', (e) => errors.push(e.message));
-      await page.goto(base + path + (mock ? (path.includes('?') ? '&' : '?') + 'mock=1' : ''));
-      await page.waitForFunction(() => document.documentElement.dataset.engineState || document.documentElement.dataset.toolState === 'done', null, { timeout: 60_000 });
+      await page.goto(base + path);
+      await page.waitForFunction(() => document.documentElement.dataset.engineState, null, { timeout: 60_000 });
       await page.waitForTimeout(4000);
       await cdp.send('HeapProfiler.collectGarbage');
       await page.waitForTimeout(500);

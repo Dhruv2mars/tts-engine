@@ -17,7 +17,6 @@ const HI = 'नमस्ते, आज मौसम बहुत अच्छा
 const IP = 'sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8';
 const CASES = [
   { key: 'indus-gpu', model: IP, kind: 'recipe', tier: 'gpu', text: HI },
-  { key: 'indus-wasm', model: IP, kind: 'recipe', tier: 'wasm', text: HI },
   { key: 'indus-stock', model: IP, kind: 'recipe', tier: 'stock', text: HI },
   { key: 'kokoro', model: 'onnx-community/Kokoro-82M-v1.0-ONNX', kind: 'recipe', tier: 'stock', text: EN, voice: 'af_heart' },
   { key: 'supertonic', model: 'Supertone/supertonic-3', kind: 'recipe', tier: 'stock', text: EN },
@@ -67,8 +66,7 @@ async function runPass({ webgpu }) {
     for (const c of CASES) {
       if (only && !only.includes(c.key)) continue;
       const tierParam = webgpu ? '&tiers=' + c.tier : '';
-      if (!webgpu && c.key !== 'indus-gpu' && c.key.startsWith('indus') && c.key !== 'indus-wasm') continue; // probing picks the tier
-      if (!webgpu && c.key === 'indus-gpu') continue;
+      if (!webgpu && c.key === 'indus-gpu') continue; // probing picks the tier (stock)
       const row = { model: c.key, repo: c.model, support: '', tier: '', installMB: '', fetchedMB: '', loadMs: '', genMs: '', audioS: '', ok: false, sameSha: false, sha: '', memLoaded: '', memAfter: '', release: '', note: '' };
       rows.push(row);
       const url = srv.base + '/host/selftest.html?idle=0' + tierParam;
@@ -147,33 +145,35 @@ async function runPass({ webgpu }) {
       logs.length = 0;
       console.log((webgpu ? '' : '[no webgpu] ') + JSON.stringify(row));
     }
-    if (webgpu && (!only || only.includes('fallback'))) rows.push(await fallbackCheck(page, srv));
+    if (webgpu && (!only || only.includes('fallback'))) rows.push(await fallbackCheck(srv));
     if (webgpu && args.resume) rows.push(await resumeCheck(page, srv));
   } finally { await close(); await srv.stop(); }
   return rows;
 }
 
-/** Packs unreachable: install must fall back gpu -> wasm -> stock and say so. Uses the Cache Storage backend (an empty,
- *  separate store) and stops as soon as the stock tier starts downloading. */
-async function fallbackCheck(page, srv) {
+/** Packs unreachable: install must fall back gpu -> stock and say so. Runs in its own throwaway profile (an empty OPFS,
+ *  so the installed gpu tier cannot answer) and stops as soon as the stock tier starts downloading. */
+async function fallbackCheck(srv) {
   const row = { model: 'pack-fallback', repo: IP, support: 'recipe', tier: '', ok: false, note: '' };
+  const b = await launch({ webgpu: true });
   try {
-    await page.goto(srv.base + '/host/selftest.html?idle=0&storage=cache&nosw&packs=' + encodeURIComponent(srv.base + '/packs-gone/'));
+    const page = b.context.pages()[0] ?? await b.context.newPage();
+    await page.goto(srv.base + '/host/selftest.html?idle=0&nosw&packs=' + encodeURIComponent(srv.base + '/packs-gone/'));
     await page.evaluate(() => window.__ready);
     const r = await page.evaluate(async (m) => {
       const notes = [];
       const off = ttsEngine.on((e) => { if (e.type === 'state' && e.detail?.includes('falling back')) notes.push(e.detail); });
-      const started = new Promise((res) => ttsEngine.on((e) => { if (e.type === 'install-progress' && e.progress.loadedBytes > 0 && notes.length >= 2) res(); }));
+      const started = new Promise((res) => ttsEngine.on((e) => { if (e.type === 'install-progress' && e.progress.loadedBytes > 0 && notes.length >= 1) res(); }));
       const inst = ttsEngine.install(m).then(() => 'done', (e) => 'error: ' + e.message);
       const first = await Promise.race([started.then(() => 'stock started'), inst, new Promise((res) => setTimeout(() => res('timeout'), 120000))]);
       off();
       return { first, notes, info: await ttsEngine.resolve(m) };
     }, IP);
     row.tier = r.info.activeTier;
-    row.ok = r.notes.length === 2 && r.info.activeTier === 'stock' && /falling back from gpu to wasm/.test(r.notes[0]) && /falling back from wasm to stock/.test(r.notes[1]);
+    row.ok = r.notes.length === 1 && r.info.activeTier === 'stock' && /falling back from gpu to stock/.test(r.notes[0]);
     row.note = r.first + '; ' + r.notes.join(' | ');
-    await page.goto('about:blank'); // abandon the stock download
   } catch (e) { row.note = String(e?.message ?? e).slice(0, 300); }
+  finally { await b.close(); } // abandons the stock download with the profile
   console.log(JSON.stringify(row));
   return row;
 }
@@ -186,7 +186,7 @@ async function resumeCheck(page, srv) {
     await page.goto(srv.base + '/host/selftest.html?idle=0&nosw');
     await page.evaluate(() => window.__ready);
     await page.evaluate((m) => ttsEngine.uninstall(m), m);
-    await page.evaluate((m) => new Promise((res) => { ttsEngine.install(m, (p) => { if (p.totalBytes - p.loadedBytes < 26e6) res(); }) /* ~12 MB of model in; cached runtime counts as loaded */.catch(() => {}); }), m);
+    await page.evaluate((m) => new Promise((res) => { ttsEngine.install(m, { onProgress: (p) => { if (p.totalBytes - p.loadedBytes < 26e6) res(); } }) /* ~12 MB of model in; cached runtime counts as loaded */.catch(() => {}); }), m);
     await page.goto('about:blank'); // kill the page mid-download: the install worker dies with it
     await page.goto(srv.base + '/host/selftest.html?idle=0&nosw');
     await page.evaluate(() => window.__ready);

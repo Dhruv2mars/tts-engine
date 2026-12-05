@@ -7,9 +7,8 @@
 import { createHost } from './host.js';
 const q = new URLSearchParams(location.search);
 const host = createHost({
-  ...(q.has('idle') ? { idleUnloadMs: Number(q.get('idle')) } : {}),
+  ...(q.has('idle') ? { releaseAfterMs: Number(q.get('idle')) } : {}),
   ...(q.get('tiers') ? { tiers: q.get('tiers').split(',') } : {}),
-  ...(q.get('storage') ? { storage: q.get('storage') } : {}),
   ...(q.get('packs') ? { packBaseUrl: q.get('packs') } : {}),
   ...(q.has('verify') ? { verifyOnLoad: true } : {}),
   ...(q.has('nosw') ? { serviceWorker: false } : {}),

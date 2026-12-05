@@ -2,8 +2,6 @@
   "//": "Deploy settings read by deploy/build.mjs, deploy/deploy.sh and deploy/smoke.mjs. See deploy/NOTES.md.",
   "workerName": "tts-engine",
   "url": "https://tts-engine.d2m.workers.dev",
-  "//webmcpOriginTrialToken": "Paste the token from https://developer.chrome.com/origin-trials (WebMCP trial, origin = url above). Or set WEBMCP_OT_TOKEN when running deploy.sh. Injected as <meta http-equiv=origin-trial> into every HTML file.",
-  "webmcpOriginTrialToken": "",
   "//coep": "require-corp or credentialless. Must match docs/isolation-notes.md (build.mjs checks).",
   "coep": "require-corp",
   "permissionsPolicy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",

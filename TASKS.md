@@ -28,7 +28,7 @@ Decisions:
 - [x] Supertonic: packs not served (OpenRAIL-M); stock tier from Hugging Face still works but needs a licence-acceptance step (UI) and an explicit `accept_license` flag for agent calls; fold in at integration
 - [ ] Missing ONNX Runtime ThirdPartyNotices file (not in the npm package); fetch from the release tag (5 Dec: raw.githubusercontent v1.31.1 and main still 404; gap documented in deploy/LICENSES.md)
 - [x] Integrate, review, commit; final deploy; e2e against the live URL (me)
-- [ ] Owner: WebMCP origin-trial token (needs his Google sign-in; steps in deploy/NOTES.md)
+- [x] (dropped: WebMCP removed 5 Dec) Owner: WebMCP origin-trial token (needs his Google sign-in; steps in deploy/NOTES.md)
 - [ ] Later (after the above): speed work resumes (E11 compiled engine, Kokoro through the compiler, live-lane decode)
 - [x] P3-E (Opus): eSpeak NG built from pinned upstream tag, own worker, GPL source served; Kokoro live
   - verified 5 Dec: my parity rerun 24/24 Kokoro strings + raw IPA identical, long text identical; Kokoro sha unchanged per P3-E selftest. espeak-ng 1.52.0 + emsdk 7.0.2, one-line glue patch (separator _), data en+hi 0.9 MB (old 24 MB), worker heap 8 MiB (old ~45 MB).
@@ -46,3 +46,7 @@ Decisions:
   - [x] P3-I (Opus): abortable install, fast resources(), sw ignoreVary, unknown_model for missing repos, Kokoro size, Kokoro language, accept_license / license_required for agents, docs (prefer CLI/?ui=0 over URL mode)
   - [x] after P3-I: my full suite green (selftest all passed, e2e bridge 10/10 webmcp 14/14 js 18/18 url 15/15 x GPU on/off, cli 30/30, deploy 116/116 + current 170/170); commit, redeploy
   - [x] (superseded) after P3-F/G/H: agent-side accept_license flag; full verification (typecheck, build, selftest, e2e all paths, deploy test); commit; deploy; e2e + CLI against live URL
+- [x] Cut pass (5 Dec, Opus subagent): bench/footprint, parity tools, mock host, committed generated docs, Cache Storage fallback, back-compat shims, unused engine options, deploy interim mode, duplicate helpers, URL mode, WebMCP; Indus wasm tier only if stock <= 1.5x wasm. Then my review + full suite.
+  - verified 5 Dec: 93 files, +349/-5655; my typecheck, build, deploy test, cli test 30/30 pass; Indus stock 1170 ms vs wasm 1127 ms -> wasm tier cut. Not committed.
+  - leftovers: `wasm` Tier value in contract/tools enum, pocket-gpu research paths (teacher forcing, trace, unused opts), pocket-v1 reference/onFrame, stale .gitignore bench patterns
+- [ ] Redesign: owner picks ONE model (5 Dec); then single-model app: own-origin weights (no HF), one engine, speak-only tools from one schema, no docs/catalog/store/tiers

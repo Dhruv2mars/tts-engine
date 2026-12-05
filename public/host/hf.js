@@ -23,9 +23,9 @@ export function parseRef(ref) {
   return { repo, revision };
 }
 
-/** URL of a file at a pinned revision. @param {string} repo @param {string} revision @param {string} path @param {'model' | 'dataset'} [kind] */
-export function fileUrl(repo, revision, path, kind = 'model') {
-  return HUB + (kind === 'dataset' ? '/datasets/' : '/') + repo + '/resolve/' + encodeURIComponent(revision) + '/' + path.split('/').map(encodeURIComponent).join('/');
+/** URL of a file at a pinned revision. @param {string} repo @param {string} revision @param {string} path */
+export function fileUrl(repo, revision, path) {
+  return HUB + '/' + repo + '/resolve/' + encodeURIComponent(revision) + '/' + path.split('/').map(encodeURIComponent).join('/');
 }
 
 export class HubError extends Error {
@@ -43,9 +43,9 @@ async function getJson(url) {
 }
 
 /** Repo metadata at a revision (default branch when omitted), with per-file sizes, LFS sha256 and git blob ids.
- *  @param {string} repo @param {string} [revision] @param {'model' | 'dataset'} [kind] @returns {Promise<RepoInfo>} */
-export async function repoInfo(repo, revision, kind = 'model') {
-  const base = HUB + '/api/' + (kind === 'dataset' ? 'datasets/' : 'models/') + repo;
+ *  @param {string} repo @param {string} [revision] @returns {Promise<RepoInfo>} */
+export async function repoInfo(repo, revision) {
+  const base = HUB + '/api/models/' + repo;
   const url = revision ? base + '/revision/' + encodeURIComponent(revision) + '?blobs=true' : base + '?blobs=true';
   try { return await getJson(url); }
   catch (e) {
@@ -96,11 +96,11 @@ export function licenseOf(info, extra = '') {
 }
 
 /** Download descriptor for a file in a repo snapshot: key in the local store, size, and how to verify it.
- *  @param {RepoInfo} info @param {string} path @param {'model' | 'dataset'} [kind] */
-export function hubFile(info, path, kind = 'model') {
+ *  @param {RepoInfo} info @param {string} path */
+export function hubFile(info, path) {
   const s = info.siblings.find((x) => x.rfilename === path);
   if (!s) throw new Error(info.id + '@' + info.sha.slice(0, 7) + ' has no file ' + path);
-  if (s.lfs?.sha256) return { path, key: s.lfs.sha256, bytes: s.lfs.size ?? s.size ?? 0, sha256: s.lfs.sha256, url: fileUrl(info.id, info.sha, path, kind), source: 'hf' };
+  if (s.lfs?.sha256) return { path, key: s.lfs.sha256, bytes: s.lfs.size ?? s.size ?? 0, sha256: s.lfs.sha256, url: fileUrl(info.id, info.sha, path), source: 'hf' };
   if (!s.blobId || s.size === undefined) throw new Error('the Hub gave no size or hash for ' + path);
-  return { path, key: 'git-' + s.blobId, bytes: s.size, gitOid: s.blobId, url: fileUrl(info.id, info.sha, path, kind), source: 'hf' };
+  return { path, key: 'git-' + s.blobId, bytes: s.size, gitOid: s.blobId, url: fileUrl(info.id, info.sha, path), source: 'hf' };
 }

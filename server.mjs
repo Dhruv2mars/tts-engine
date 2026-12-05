@@ -4,12 +4,10 @@
 // Model files are NOT served here: browsers fetch them from Hugging Face.
 const ROOT = new URL('./', import.meta.url).pathname;
 // SITE=dist serves the Vite build (the product as deployed: dist/ holds the app plus a copy of public/); SITE=<abs dir>
-// serves another build (e.g. a frozen "before" copy for bench/footprint). Default: public/ (host self-test pages).
+// serves another build. Default: public/ (host self-test pages).
 const SITE = process.env.SITE ? (process.env.SITE.startsWith('/') ? process.env.SITE : ROOT + process.env.SITE).replace(/\/?$/, '/') : ROOT + 'public/';
 const MOUNTS = [
   ['/packs/', ROOT + 'artifacts/packs/'],
-  // tools/parity.mjs only: the research prototype's engines and model files, to compare PCM and speed (PROTO=<dir>)
-  ...(process.env.PROTO ? [['/proto/', process.env.PROTO + '/app/public/'], ['/proto-models/', process.env.PROTO + '/models/']] : []),
   ['/', SITE],
 ];
 const iso = !process.env.NOISO;

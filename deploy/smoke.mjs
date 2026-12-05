@@ -23,7 +23,7 @@ const bust = () => '?smoke=' + Date.now().toString(36); // never let an edge-cac
 const get = (path, init) => fetch(base + path, { redirect: 'manual', ...init });
 
 const info = await (await fetch(base + '/deploy.json' + bust())).json().catch(() => null);
-if (!check('deploy.json readable', info, info ? { mode: info.mode, builtAt: info.builtAt, commit: info.commit } : undefined)) finish();
+if (!check('deploy.json readable', info, info ? { builtAt: info.builtAt, commit: info.commit } : undefined)) finish();
 const coep = info.headers['Cross-Origin-Embedder-Policy'];
 
 // ---- 1. headers per asset class
@@ -47,7 +47,7 @@ const classes = [
   ['deploy.json', 'deploy.json', { type: /^application\/json/, cache: /^no-cache$/, cors: true }],
 ];
 for (const [name, rel, want] of classes) {
-  if (!rel) { check(name + ': present in this build', info.mode === 'interim' || ['hashed asset', 'wasm', 'vendored module', 'recipe'].includes(name) ? 'skip' : false, 'not in this build'); continue; }
+  if (!rel) { check(name + ': present in this build', ['hashed asset', 'wasm', 'vendored module', 'recipe'].includes(name) ? 'skip' : false, 'not in this build'); continue; }
   const path = rel.startsWith('/') ? rel : '/' + rel;
   const r = await get(path + bust());
   const h = (k) => r.headers.get(k) ?? '';
@@ -56,8 +56,7 @@ for (const [name, rel, want] of classes) {
   if (want.type) check(name + ': Content-Type', want.type.test(h('content-type')), h('content-type'));
   if (want.cache) check(name + ': Cache-Control', want.cache.test(h('cache-control')), h('cache-control'));
   if (want.cors) check(name + ': readable cross-origin', h('access-control-allow-origin') === '*' && h('cross-origin-resource-policy') === 'cross-origin', { acao: h('access-control-allow-origin'), corp: h('cross-origin-resource-policy') });
-  if (name === 'html' && info.originTrial === 'set') check('html: origin-trial meta tag', /<meta http-equiv="origin-trial"/.test(await r.text()));
-  else await r.body?.cancel();
+  await r.body?.cancel();
 }
 {
   const r = await get('/no-such-file-' + Date.now());
@@ -152,7 +151,7 @@ if (packs.length) {
   check('pack ' + p.path + ': full download sha256', got === p.sha256 && buf.length === p.bytes, { bytes: buf.length, MiBps: +(buf.length / 2 ** 20 / sec).toFixed(1) });
   const t = tails.get(p.path);
   check('pack ' + p.path + ': ranges match the file', t && t.first === Buffer.from(buf.subarray(0, 16)).toString('hex') && t.last === Buffer.from(buf.subarray(-16)).toString('hex'));
-} else check('pack files', info.mode === 'interim' ? 'skip' : Object.keys(info.packs).length === 0 ? 'skip' : false, 'this build serves no packs');
+} else check('pack files', Object.keys(info.packs).length === 0 ? 'skip' : false, 'this build serves no packs');
 
 // ---- 3. the page in headless Helium
 if (!noBrowser) await browser();
@@ -176,11 +175,11 @@ async function browser() {
     page.on('requestfailed', (r) => { const f = r.failure()?.errorText ?? ''; if (!/ERR_ABORTED/.test(f)) failed.push(r.url().slice(0, 160) + ' ' + f); });
     const resp = await page.goto(base + '/', { waitUntil: 'load', timeout: 60_000 });
     check('page: loads', resp?.status() === 200, resp?.status());
-    // Interim page finishes its own probe; the app exposes window.ttsEngine (src/contract.d.ts).
-    const ready = await page.waitForFunction(() => window.__interim?.done || window.ttsEngine, null, { timeout: 30_000 }).then(() => true, () => false);
+    // The app exposes window.ttsEngine (src/contract.d.ts).
+    const ready = await page.waitForFunction(() => window.ttsEngine, null, { timeout: 30_000 }).then(() => true, () => false);
     await page.waitForTimeout(3000);
     const probe = await page.evaluate(async (files) => {
-      const res = { crossOriginIsolated, webgpu: 'gpu' in navigator, webmcp: 'modelContext' in document, ttsEngine: typeof window.ttsEngine,
+      const res = { crossOriginIsolated, webgpu: 'gpu' in navigator, ttsEngine: typeof window.ttsEngine,
         sharedArrayBuffer: typeof SharedArrayBuffer, hf: [] };
       for (const [i, url] of files.entries()) {
         try {
@@ -191,12 +190,12 @@ async function browser() {
       }
       return res;
     }, config.smoke.hfFiles);
-    check('page: app or interim probe ready', ready);
+    check('page: app ready', ready);
     check('page: crossOriginIsolated === true', probe.crossOriginIsolated === true && probe.sharedArrayBuffer === 'function');
     check('page: zero console errors', errors.length === 0, errors);
     check('page: no failed requests', failed.length === 0, failed);
     for (const h of probe.hf) check('page: Hugging Face fetch ' + h.url.replace('https://huggingface.co/', ''), (h.status === 200 || h.status === 206) && h.bytes > 0 && !h.error, h);
-    check('page: info', true, { webgpu: probe.webgpu, webmcp: probe.webmcp, ttsEngine: probe.ttsEngine, warnings: warnings.slice(0, 10) });
+    check('page: info', true, { webgpu: probe.webgpu, ttsEngine: probe.ttsEngine, warnings: warnings.slice(0, 10) });
     if (info.espeak) {
       // eSpeak NG's worker starts under the live headers (COEP) and phonemises, by messages only (its own protocol)
       const ph = await page.evaluate(async (url) => {

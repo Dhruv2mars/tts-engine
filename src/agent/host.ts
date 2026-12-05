@@ -1,9 +1,16 @@
-// Loads the engine host (P3-A's plain ES module under public/host/, copied unchanged by the build) or the mock.
+// Loads the engine host: public/host/host.js, a plain ES module served as is (never bundled). The agent tools share its
+// helpers (matchLanguage, abortable) through hostModule(), so each exists once.
 import type { TtsHost } from '../contract';
 
-export function loadHost(mock: boolean): Promise<TtsHost> {
-  const load = mock
-    ? import('./mock-host').then((m) => m.createHost())
-    : import(/* @vite-ignore */ new URL('/host/host.js', location.href).href).then((m: { createHost: (o?: object) => TtsHost | Promise<TtsHost> }) => m.createHost({}));
-  return load.then((host) => { window.ttsEngine = host; return host; });
+export interface HostModule {
+  createHost(options?: object): TtsHost | Promise<TtsHost>;
+  matchLanguage(want: string, langs: string[]): string | undefined;
+  abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T>;
+}
+
+let mod: Promise<HostModule> | null = null;
+export const hostModule = () => (mod ??= import(/* @vite-ignore */ new URL('/host/host.js', location.href).href) as Promise<HostModule>);
+
+export function loadHost(): Promise<TtsHost> {
+  return hostModule().then((m) => m.createHost({})).then((host) => { window.ttsEngine = host; return host; });
 }

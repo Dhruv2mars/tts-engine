@@ -59,5 +59,3 @@ details[open] summary { margin-bottom: 0.5rem; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .skip { position: absolute; left: 0.5rem; top: -3rem; padding: 0.4rem 0.75rem; background: var(--ui-background); border: 1px solid var(--ui-border); border-radius: var(--ui-radius); z-index: 10; }
 .skip:focus { top: 0.5rem; }
-#url-mode { margin: 1rem; white-space: pre-wrap; font: 13px/1.4 ui-monospace, monospace; }
-#url-mode:empty { display: none; }

@@ -1,7 +1,7 @@
 // @ts-check
 // Engine host: implements TtsHost (src/contract.d.ts). A model is a Hugging Face repo id. resolve() decides how it runs:
 //   recipe  - public/recipes/<name>.json + adapter: original files from Hugging Face, optional accelerated packs (derived
-//             files served by this app under the pack base URL) for the gpu and wasm tiers;
+//             files served by this app under the pack base URL) for the gpu tier;
 //   generic - no recipe; Transformers.js (engine/generic/) runs it on the stock tier from the original files;
 //   unsupported - with a reason an agent can act on.
 // Downloads stream from Hugging Face (and packs) straight into OPFS in a worker, verified against the Hub's sha256 / git
@@ -34,12 +34,10 @@ import { planGeneric } from '../engine/generic/plan.js';
  *                                          unload()). Agents speak in bursts; between bursts the page should cost nothing:
  *                                          the worker (GPU device, WASM heaps) is terminated and the model is listed as
  *                                          state 'released'. The next request reloads it from local storage (gpu tier about
- *                                          0.15 s, wasm about 1 s) and reports timings.reload and timings.loadMs. Per model:
+ *                                          0.15 s, stock about 1 s) and reports timings.reload and timings.loadMs. Per model:
  *                                          SpeakRequest.releaseAfterMs / load(id, { releaseAfterMs }).
- * @property {number} [idleUnloadMs]        old name of releaseAfterMs
  * @property {number} [threads]             WASM threads per model when cross-origin isolated (default min(4, cores))
- * @property {Tier[]} [tiers]               tiers this host may use (default all), e.g. ['wasm', 'stock'] to keep off the GPU
- * @property {'opfs' | 'cache'} [storage]   preferred storage backend (default OPFS, falls back to Cache Storage)
+ * @property {Tier[]} [tiers]               tiers this host may use (default all), e.g. ['stock'] to keep off the GPU
  * @property {string | false} [serviceWorker]  offline service worker (default ../sw.js from this module; false = none)
  * @property {number} [agentMemoryTimeoutMs] how long resources() waits for measureUserAgentSpecificMemory (default 8000; 0 = skip)
  * @property {boolean} [verifyOnLoad]       re-hash every stored file while loading (default false: verified at install)
@@ -62,7 +60,7 @@ class Host {
   constructor(o) {
     this.o = o;
     this.indexUrl = new URL(o.recipesUrl ?? 'recipes/index.json', typeof o.recipesUrl === 'string' ? location.href : APP);
-    this.idleUnloadMs = o.releaseAfterMs ?? o.idleUnloadMs ?? 5000;
+    this.releaseAfterMs = o.releaseAfterMs ?? 5000;
     /** @type {Map<string, number>} */ this.policy = new Map(); // model id -> releaseAfterMs set by a request
     /** @type {Map<string, { tier: Tier, lastUsed: number, loadMs: number, releaseAfterMs: number }>} */ this.released = new Map();
     /** @type {Map<string, { to: string, note: string }>} */ this.aliases = new Map(); // lower-case repo -> recipe repo
@@ -76,12 +74,12 @@ class Host {
     /** @type {Map<string, string>} */ this.notes = new Map(); // model id -> last tier fallback note
     /** @type {Promise<any>} */ this.queue = Promise.resolve();
     this.pending = 0;
-    this.storeP = Store.open({ prefer: o.storage });
+    this.storeP = Store.open();
     /** @type {Promise<any> | null} */ this.probeP = null;
     /** @type {Promise<any> | null} */ this.indexP = null;
     /** @type {Map<string, Promise<any>>} */ this.recipeP = new Map();
     /** @type {Set<LoadedModel>} */ this.live = new Set(); // every engine worker that exists, loading or loaded
-    // Leaving the page (an agent's next URL-mode call, a navigation, tab close, the back/forward cache): free every model
+    // Leaving the page (a navigation, tab close, the back/forward cache): free every model
     // now. pagehide must be handled synchronously, so workers are terminated outright, which frees their GPU devices and
     // WASM heaps; a page restored from the back/forward cache lists them as released and reloads on the next request.
     if (typeof document !== 'undefined') addEventListener('pagehide', () => this.releaseNow('page hidden'));
@@ -344,9 +342,9 @@ class Host {
 
   /** One download per model, shared by every caller. A caller's signal withdraws only its own wait; the download stops
    *  when no caller is left waiting (callers without a signal always wait). Stored and partial files stay for a resume.
-   *  @param {string} ref @param {InstallOptions | ((p: InstallProgress) => void)} [o] */
-  async install(ref, o) {
-    const { signal, onProgress } = typeof o === 'function' ? { signal: undefined, onProgress: o } : (o ?? {});
+   *  @param {string} ref @param {InstallOptions} [o] */
+  async install(ref, o = {}) {
+    const { signal, onProgress } = o;
     if (signal?.aborted) throw abortError();
     await this.index().catch(() => null);
     const modelId = this.canon(ref);
@@ -446,7 +444,7 @@ class Host {
           }
         };
         w.onerror = (e) => { e.preventDefault?.(); reject(new Error('install worker crashed: ' + (e.message || 'unknown'))); };
-        w.postMessage({ op: 'install', storage: store.kind, concurrency: this.o.downloadConcurrency ?? 3,
+        w.postMessage({ op: 'install', concurrency: this.o.downloadConcurrency ?? 3,
           files: files.map((d) => ({ key: d.key, bytes: d.bytes, url: d.url, sha256: d.sha256, gitOid: d.gitOid })) });
       });
     } finally { signal.removeEventListener('abort', onAbort); w.terminate(); }
@@ -540,7 +538,7 @@ class Host {
   }
 
   /** How long a model stays loaded after its last request. @param {string} id */
-  releaseFor(id) { return this.policy.get(id) ?? this.idleUnloadMs; }
+  releaseFor(id) { return this.policy.get(id) ?? this.releaseAfterMs; }
 
   /** @param {string} id @param {unknown} ms */
   setPolicy(id, ms) {
@@ -588,7 +586,7 @@ class Host {
       const info = await lm.call({
         op: 'load', model: { id, voices: r.info.voices, sampleRate: r.info.sampleRate }, tier: p.entry,
         adapterUrl: new URL(p.entry.adapter, APP).href, baseUrl: APP.href,
-        threads: probe.threads, storage: (await this.storeP).kind, verifyOnLoad: !!this.o.verifyOnLoad,
+        threads: probe.threads, verifyOnLoad: !!this.o.verifyOnLoad,
       });
       lm.info = info;
       lm.loadMs = performance.now() - t0;
@@ -660,7 +658,7 @@ class Host {
     let language = req.language;
     if (language !== undefined) {
       const m = typeof language === 'string' ? (r.info.languages.length ? matchLanguage(language, r.info.languages) : language) : undefined;
-      if (!m) throw Object.assign(new Error(id + ': unknown language "' + language + '"; languages: ' + r.info.languages.join(', ')), { code: 'invalid_input', valid: r.info.languages });
+      if (!m) throw Object.assign(new Error('Model "' + id + '" does not list language "' + language + '".'), { code: 'invalid_input', valid: r.info.languages, hint: 'Omit language to let the model detect it, or use one of valid.' });
       language = m;
     }
     this.setPolicy(id, req.releaseAfterMs);
@@ -727,8 +725,7 @@ class Host {
     let agentBytes = null;
     const timeout = this.o.agentMemoryTimeoutMs ?? 8000;
     const measure = /** @type {any} */ (performance).measureUserAgentSpecificMemory;
-    const full = o.detail === 'full' || o.agentMemory === true;
-    if (full && timeout > 0 && measure && globalThis.crossOriginIsolated) {
+    if (o.detail === 'full' && timeout > 0 && measure && globalThis.crossOriginIsolated) {
       agentBytes = await Promise.race([measure.call(performance).then((/** @type {any} */ r) => r.bytes, () => null),
         new Promise((r) => setTimeout(() => r(null), timeout))]);
     }
@@ -763,16 +760,20 @@ function runtimeCurrent(hit, want) {
 }
 
 /** "en" -> "en-US" when the model lists "en-US": the model's language for a requested BCP 47 tag (case-insensitive; a tag
- *  matches when equal, or when one is a prefix of the other at a subtag boundary), or undefined.
+ *  matches when equal, or when one is a prefix of the other at a subtag boundary), or undefined. Also used by the agent
+ *  tools (src/agent/tools.ts, through src/agent/host.ts).
  *  @param {string} want @param {string[]} langs */
 export function matchLanguage(want, langs) {
   const w = want.toLowerCase();
   return langs.find((l) => l.toLowerCase() === w) ?? langs.find((l) => { const x = l.toLowerCase(); return x.startsWith(w + '-') || w.startsWith(x + '-'); });
 }
 
-/** @template T @param {Promise<T>} p @param {AbortSignal | undefined} signal @returns {Promise<T>} */
-function abortable(p, signal) {
+/** Settles with p, or rejects with an AbortError as soon as signal aborts (at once if it already has), so a cancelled
+ *  caller returns even when the work behind p goes on. Also used by the agent tools (src/agent/tools.ts).
+ *  @template T @param {Promise<T>} p @param {AbortSignal | undefined} signal @returns {Promise<T>} */
+export function abortable(p, signal) {
   if (!signal) return p;
+  if (signal.aborted) return Promise.reject(abortError());
   return new Promise((resolve, reject) => {
     const on = () => reject(abortError());
     signal.addEventListener('abort', on, { once: true });

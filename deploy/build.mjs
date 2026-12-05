@@ -2,10 +2,9 @@
 // Assembles .deploy/ (the Worker's static-asset directory, wrangler.jsonc) and checks it against the platform and the
 // licence audit. Never writes into dist/ or artifacts/.
 //
-//   bun deploy/build.mjs              frontend from dist/ (P3-B's "bun run build") + packs from artifacts/packs/
-//   bun deploy/build.mjs --interim    frontend from deploy/interim/ (a status page) while dist/ is not ready
+//   bun deploy/build.mjs    frontend from dist/ ("bun run build") + packs from artifacts/packs/
 //
-// Fails if: dist/ (or dist/index.html) is missing or is the old validation build; a file is over 25 MiB or there are
+// Fails if: dist/ (or dist/index.html, llms.txt, agents.md) is missing or is the old validation build; a file is over 25 MiB or there are
 // over 20,000 files (Workers static assets, Free plan); a pack file is over 24 MiB, missing, unlisted in every recipe,
 // or its size/sha256 differs from the recipe; a pack or vendored runtime has no licence decision in public/licenses.json;
 // a served vendored runtime lacks its licence text; the served eSpeak NG files differ from tools/espeak/dist/BUILDINFO.json
@@ -21,7 +20,6 @@ const ROOT = resolve(import.meta.dir, '..');
 // TTS_DIST / TTS_PACKS point the build at fixtures (deploy/test.sh); the deploy itself always uses the defaults.
 const OUT = join(ROOT, '.deploy'), DIST = resolve(ROOT, process.env.TTS_DIST || 'dist'), PACKS = resolve(ROOT, process.env.TTS_PACKS || 'artifacts/packs');
 const NOTICES = join(ROOT, 'deploy/notices');
-const interim = process.argv.includes('--interim');
 
 // https://developers.cloudflare.com/workers/platform/limits/#static-assets (Free plan)
 const MAX_FILE = 25 * 1024 * 1024, MAX_FILES = 20_000, MAX_HEADER_RULES = 100, MAX_HEADER_LINE = 2000;
@@ -55,13 +53,12 @@ if (await exists(notes)) {
 } else warn('docs/isolation-notes.md does not exist yet; using COEP ' + coep + ' from deploy/config.json');
 
 // ---- frontend
-const FRONT = interim ? join(ROOT, 'deploy/interim') : DIST;
-if (!interim) {
-  if (!(await exists(join(DIST, 'index.html')))) throw new Error('dist/index.html is missing: run "bun run build" (P3-B) first, or use --interim');
-  if (await exists(join(DIST, 'probe.js')) && /platform validation/.test(await readFile(join(DIST, 'index.html'), 'utf8'))) {
-    throw new Error('dist/ holds the old validation build, not the frontend: run "bun run build" first');
-  }
+const FRONT = DIST;
+if (!(await exists(join(DIST, 'index.html')))) throw new Error('dist/index.html is missing: run "bun run build" first');
+if (await exists(join(DIST, 'probe.js')) && /platform validation/.test(await readFile(join(DIST, 'index.html'), 'utf8'))) {
+  throw new Error('dist/ holds the old validation build, not the frontend: run "bun run build" first');
 }
+for (const f of ['llms.txt', 'agents.md']) if (!(await exists(join(DIST, f)))) throw new Error('dist/' + f + ' is missing: run "bun run build" (vite.config.ts agentDocs emits it)');
 await rm(OUT, { recursive: true, force: true });
 await mkdir(OUT, { recursive: true });
 await cp(FRONT, OUT, { recursive: true, filter: (s) => !relative(FRONT, s).split('/').some((p) => p.startsWith('.')) });
@@ -136,7 +133,7 @@ if (await exists(join(OUT, 'vendor/espeak'))) {
 // ---- accelerated packs
 const packFiles = new Map(); // "/packs/<id>/<file>" -> { bytes, sha256, abs }
 const packDecisions = new Map();
-if (!interim && await exists(PACKS)) {
+if (await exists(PACKS)) {
   for (const e of await readdir(PACKS, { withFileTypes: true })) {
     if (!e.isDirectory() || e.name.startsWith('.')) continue;
     const d = licenses.packs?.find((p) => e.name === p.prefix || e.name.startsWith(p.prefix + '-') || e.name.startsWith(p.prefix + '@'));
@@ -151,7 +148,7 @@ if (!interim && await exists(PACKS)) {
       packFiles.set('/packs/' + e.name + '/' + f.rel, { bytes: f.bytes, abs: to });
     }
   }
-} else if (!interim) warn('artifacts/packs/ does not exist: deploying without accelerated packs');
+} else warn('artifacts/packs/ does not exist: deploying without accelerated packs');
 
 // ---- recipes <-> pack files, byte for byte
 const recipeFiles = (await exists(join(OUT, 'recipes'))) ? (await walk(join(OUT, 'recipes'))).filter((f) => f.rel.endsWith('.json')) : [];
@@ -195,20 +192,7 @@ for (const id of noticeIds) if (await exists(join(NOTICES, id))) await cp(join(N
 for (const t of usedThirdParty) for (const n of t.notices ?? []) if (!(await exists(join(OUT, n)))) fail(t.id + ' is served without its licence text ' + n);
 for (const [, d] of packDecisions) for (const n of d.notices ?? []) if (!(await exists(join(OUT, n)))) fail('pack ' + d.prefix + ' is served without ' + n);
 
-// ---- origin-trial token (meta tag in every HTML file)
-const token = (process.env.WEBMCP_OT_TOKEN || config.webmcpOriginTrialToken || '').trim();
-if (/[\s"<>]/.test(token)) throw new Error('origin-trial token must be one line of base64');
 let all = await walk(OUT);
-const html = all.filter((f) => f.rel.endsWith('.html'));
-if (token) {
-  for (const f of html) {
-    const src = await readFile(f.abs, 'utf8');
-    if (src.includes(token)) continue;
-    const meta = '<meta http-equiv="origin-trial" content="' + token + '">';
-    const out = /<head[^>]*>/i.test(src) ? src.replace(/<head[^>]*>/i, (m) => m + '\n' + meta) : meta + '\n' + src;
-    await writeFile(f.abs, out);
-  }
-}
 
 // ---- hashed assets (Vite: /assets/<name>-<hash>.<ext>) are immutable
 const assetFiles = all.filter((f) => f.rel.startsWith('assets/'));
@@ -239,8 +223,8 @@ try { commit = (await Bun.$`git -C ${ROOT} rev-parse --short HEAD`.quiet().text(
 all = (await walk(OUT)).filter((f) => !f.rel.startsWith('.worker/') && !['_headers', '.assetsignore'].includes(f.rel));
 const pick = (re) => all.find((f) => re.test(f.rel))?.rel;
 const deployInfo = {
-  app: 'tts-engine', builtAt: new Date().toISOString(), commit, mode: interim ? 'interim' : 'app',
-  headers: base, originTrial: token ? 'set' : 'not set',
+  app: 'tts-engine', builtAt: new Date().toISOString(), commit,
+  headers: base,
   recipes, packs: packManifest, withheld, thirdParty: usedThirdParty.map((t) => t.id), espeak, cli: cliInfo,
   samples: {
     html: '/', hashedAsset: pick(/^assets\/.+\.js$/), wasm: pick(/\.wasm$/), mjs: pick(/^vendor\/.+\.m?js$/),
@@ -259,11 +243,11 @@ const total = all.reduce((a, f) => a + f.bytes, 0);
 const largest = all.reduce((a, f) => (f.bytes > a.bytes ? f : a), { bytes: 0 });
 const packBytes = Object.values(packManifest).reduce((a, p) => a + p.bytes, 0);
 console.log(JSON.stringify({
-  mode: deployInfo.mode, files: all.length, totalMiB: +(total / 2 ** 20).toFixed(1),
+  files: all.length, totalMiB: +(total / 2 ** 20).toFixed(1),
   packFiles: Object.keys(packManifest).length, packMiB: +(packBytes / 2 ** 20).toFixed(1),
   immutablePackFiles: Object.values(packManifest).filter((p) => p.immutable).length,
   recipes: recipes.length, largestFile: { path: '/' + (largest.rel ?? ''), MiB: +(largest.bytes / 2 ** 20).toFixed(2) },
-  withheld: withheld.map((w) => w.path), thirdParty: deployInfo.thirdParty, espeak: espeak ? espeak.version + ', ' + espeak.files.length + ' files' : 'not served', coep, originTrial: deployInfo.originTrial,
+  withheld: withheld.map((w) => w.path), thirdParty: deployInfo.thirdParty, espeak: espeak ? espeak.version + ', ' + espeak.files.length + ' files' : 'not served', coep,
 }, null, 1));
 for (const w of warnings) console.error('warning: ' + w);
 if (errors.length) { console.error('\nBUILD FAILED:\n- ' + errors.join('\n- ')); process.exit(1); }

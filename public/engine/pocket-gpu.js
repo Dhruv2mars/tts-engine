@@ -18,9 +18,9 @@ const budgetFor = (T) => Math.min(250, Math.max(75, 8 * T + 50));
 // KV slots per lane sized to the request: voice prefix + text (bucketed at 32 tokens) + up to KV_STEPS frames. Measured
 // speech runs about 2.0 to 2.5 frames per token (at most 73 frames for a 32-token chunk on the frozen seeds), so 128 steps
 // is rarely exceeded; when a lane is still talking at the cap the group reruns with the full cache (same output, slower).
-// opts.kv 'full' restores the old fixed 416-slot cache.
+// Teacher-forced runs use the full cache (CAP) from the start.
 const KV_STEPS = 128;
-const capFor = (Tmax, o = {}) => (o.kv === 'full' ? CAP : VOICE + (Tmax <= 32 ? 32 : TMAX) + (o.kvSteps ?? KV_STEPS) + 4 + 4);
+const capFor = (/** @type {number} */ Tmax) => VOICE + (Tmax <= 32 ? 32 : TMAX) + KV_STEPS + 4 + 4;
 const DIR = 'inaya-gpu';
 const FILES = ['loop.json', 'loop.bin', 'text-lut.bin', 'mimi.json', 'mimi.bin', 'tokenizer.model', 'inaya.safetensors', 'bundle.json'];
 const LIMITS = ['maxBufferSize', 'maxStorageBufferBindingSize', 'maxStorageBuffersPerShaderStage', 'maxComputeWorkgroupStorageSize', 'maxComputeInvocationsPerWorkgroup'];
@@ -105,7 +105,7 @@ export class PocketGpuEngine {
     // Shaders for the common shape (6 lanes = a ~30 s script, 8-frame decoder blocks); other shapes compile on first use.
     onProgress('compiling shaders');
     const lanes = Number(opts.warmLanes ?? 6), T = Number(opts.block ?? 8);
-    if (lanes > 0) await this.programs(lanes, T, opts.loopCfg ?? {}, capFor(32, opts));
+    if (lanes > 0) await this.programs(lanes, T, opts.loopCfg ?? {}, capFor(32));
     const tCompile = performance.now();
     this.bytes = L.bytes;
     this.fetchMs = L.fetchMs; // weight fetch (network or Cache API)
@@ -157,7 +157,7 @@ export class PocketGpuEngine {
     const parts = [], traces = [];
     let firstAt = null;
     for (let g = 0; g < jobs.length; g += width) {
-      let r = await this.runGroup(jobs.slice(g, g + width), o, prof, t0, capFor(Math.max(...jobs.slice(g, g + width).map((j) => j.T)), o.teacher ? { kv: 'full' } : o));
+      let r = await this.runGroup(jobs.slice(g, g + width), o, prof, t0, o.teacher ? CAP : capFor(Math.max(...jobs.slice(g, g + width).map((j) => j.T))));
       if (r.overflow) { prof.kvRetries = (prof.kvRetries ?? 0) + 1; r = await this.runGroup(jobs.slice(g, g + width), o, prof, t0, CAP); }
       parts.push(r.audio);
       if (r.trace) traces.push(...r.trace);

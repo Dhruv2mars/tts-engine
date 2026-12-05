@@ -99,7 +99,7 @@
     "url": "https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE"
    },
    "reason": "OpenRAIL-M lets a distributor share the model or derivatives only if it makes the use-based restrictions (Attachment A) an enforceable provision of an agreement with every recipient and gives them a copy of the licence (sections 4(a) and 4(b)). This site has no terms-acceptance step, so it serves no Supertonic packs. Users download the original files from Hugging Face under Supertone's licence.",
-   "toEnable": "Gate each Supertonic pack download behind an explicit acceptance of OpenRAIL-M (UI checkbox and an acceptLicense: \"OpenRAIL-M\" argument in the JS API and WebMCP tool), serve the LICENSE next to the packs, then set served: true."
+   "toEnable": "Gate each Supertonic pack download behind an explicit acceptance of OpenRAIL-M (UI checkbox and accept_license: true in the agent tools), serve the LICENSE next to the packs, then set served: true."
   }
  ],
  "thirdParty": [

@@ -24,20 +24,19 @@ A headless library of interface behaviours (focus, keyboard navigation, selectio
 - Undo: `createHistory(agent)` records value changes, `history.undoSource("agent")` reverts what the agent did; `stageChanges` applies a set of values reversibly (experimental).
 - Custom primitives join the bridge with an `agent: { actions, closed, items, reveals, shown, secret }` key.
 - `agentTools`: the three tools (`snapshot`, `act`, `query`) as names, descriptions and JSON Schemas. On a server you pass them to the AI SDK's `streamText` as tools without `execute`, so the browser runs them (`run-on-your-server` docs page).
-- In the browser: `registerTools(agent, { allow })` registers the same three tools with `document.modelContext.registerTool` (WebMCP), with annotations `readOnlyHint` (snapshot), `consequentialHint` (act) and `untrustedContentHint` (all). It does nothing when `document.modelContext` is absent, and it does not look at the older `navigator.modelContext`. `allow` is required because the browser's agent is not yours.
+- In the browser: `registerTools(agent, { allow })` registers the same three tools with `document.modelContext.registerTool` (WebMCP), with annotations `readOnlyHint` (snapshot), `consequentialHint` (act) and `untrustedContentHint` (all). It does nothing when `document.modelContext` is absent, and it does not look at the older `navigator.modelContext`. `allow` is required because the browser's agent is not yours. tts-engine does not call it (no WebMCP).
 
 ## How tts-engine uses it
 
 - Adapter: **React** (`@ui-sdk/react` 0.1.0-beta.24 with React 19.3). Reason: it is the adapter every doc page and the Vite guide lead with, and it is current; `@ui-sdk/web` is one release behind. Web Components would drop React's ~60 KB gzip, but the page's weight is dominated by UI SDK itself (Select's popup and positioning code, the 50 KB-raw agent bridge), and the agent paths never load the UI at all (see below), so the gain would only reach the 1% human case.
 - Styling: `@ui-sdk/core/layer.css` + `@ui-sdk/core/web.css` with a few layout rules, as the installation page prescribes. No Tailwind, no shadcn/ui components (shadcn/ui is a layer above; UI SDK's docs don't require it).
-- `src/ui/agent.ts`: `createAgent()` exposed as `window.uiAgent`, and `registerTools(agent, { allow: (step) => !step.confirm })`, so a browser agent can do everything except "Delete <model>" (marked `data-agent-confirm`).
+- `src/ui/agent.ts`: `createAgent()` exposed as `window.uiAgent`. "Delete <model>" is marked `data-agent-confirm` (needs a person).
 - `src/ui/readout.ts`: a custom primitive (`definePrimitive` + `createParts`) whose controlled `value` shows in the snapshot. "Repo details", "Speech result" and "Resources" use it, so an agent reads lookup, speech and memory results semantically instead of scraping text.
 - Labels (`src/ui/labels.ts`) are chosen so no label's words are contained in another's, because a ref matches every label holding its words.
-- Measured (`bun bench/agent-e2e/heap.mjs`, real host, headless Helium 158, after GC): the UI chunk is 468 KB raw / 155 KB gzip JS (React DOM about 200 KB raw of it, UI SDK about 260 KB) plus 92 KB / 12 KB CSS; the boot chunk every mode loads is 22 KB / 8 KB. Idle JS heap: 4.1 MB with the UI, 1.7 MB for `/?ui=0`, 1.9 MB for URL mode.
+- Measured (`bun bench/agent-e2e/heap.mjs`, real host, headless Helium 158, after GC): the UI chunk is 468 KB raw / 155 KB gzip JS (React DOM about 200 KB raw of it, UI SDK about 260 KB) plus 92 KB / 12 KB CSS; the boot chunk every mode loads is 22 KB / 8 KB. Idle JS heap: 4.1 MB with the UI, 1.7 MB for `/?ui=0`.
 
 ## Not confirmed
 
 - Shu Ding's role: named in @cramforce's post and in replies, but no post of his own about UI SDK was readable without an account, and he has no commits in the public history (the repo appears squashed to shadcn's commits).
 - The full text of the two launch posts beyond the first 280 characters, and the launch video.
 - That `size-budget.json` numbers are gzip bytes (the size script imports `gzipSync`, but I didn't trace which number it records).
-- Behaviour of `registerTools` in a browser with the stable (non-flag) WebMCP; tested only with Helium 158 and `--enable-features=WebMCP`.

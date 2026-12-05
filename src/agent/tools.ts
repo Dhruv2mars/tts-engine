@@ -1,8 +1,9 @@
-// One set of tool definitions drives every agent interface: explicit WebMCP tools, window.ttsEngineTools,
-// URL mode, and the generated /llms.txt and /agents.md. Handlers are thin calls into TtsHost (src/contract.d.ts)
+// One set of tool definitions drives every agent interface: window.ttsEngineTools, the CLI/MCP bridge (through it),
+// and the generated /llms.txt and /agents.md. Handlers are thin calls into TtsHost (src/contract.d.ts)
 // and never throw: failures resolve { ok: false, error: { code, message, hint?, valid? } }.
 import type { ModelInfo, SpeakResult, TtsHost } from '../contract';
 import { accept, accepted, licenceFile, restricted } from './licence';
+import { hostModule } from './host';
 
 export type Json = Record<string, unknown>;
 export type ToolErrorBody = { code: string; message: string; hint?: string; valid?: unknown[] };
@@ -73,16 +74,9 @@ export const publicModel = (m: ModelInfo) => ({
 export const ABORTED_MESSAGE = 'The call was cancelled. Downloaded and partly downloaded files are kept, so the next install_model, load_model or speak of this model resumes the download.';
 const checkAbort = (signal?: AbortSignal) => { if (signal?.aborted) throw new ToolFailure('aborted', ABORTED_MESSAGE); };
 
-/** Resolve even when the host ignores the signal, so a cancelled call returns at once. */
-function abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return p;
-  checkAbort(signal);
-  return new Promise<T>((resolve, reject) => {
-    const on = () => reject(new ToolFailure('aborted', ABORTED_MESSAGE));
-    signal.addEventListener('abort', on, { once: true });
-    p.then(resolve, reject).finally(() => signal.removeEventListener('abort', on));
-  });
-}
+/** The host module's abortable (rejects with an AbortError, which callTool reports as aborted): a cancelled call returns
+ *  at once even when the host goes on with the work. */
+const abortable = async <T>(p: Promise<T>, signal?: AbortSignal): Promise<T> => (await hostModule()).abortable(p, signal);
 
 async function knownIds(host: TtsHost) {
   try { return (await host.listModels()).filter((m) => m.support !== 'unsupported').map((m) => m.id); } catch { return []; }
@@ -101,17 +95,10 @@ async function resolveModel(host: TtsHost, raw: string, signal?: AbortSignal): P
   const ref = parseRef(raw);
   try { return await abortable(host.resolve(ref), signal); }
   catch (e) {
-    if (e instanceof ToolFailure) throw e;
+    if (e instanceof ToolFailure || (e as Error)?.name === 'AbortError') throw e;
     throw new ToolFailure('unknown_model', 'Could not look up "' + ref + '" on Hugging Face: ' + String((e as Error)?.message ?? e),
       { hint: 'Check the repo id and that the repo is public, or use one of the ids in valid.', valid: await knownIds(host) });
   }
-}
-
-/** "en" -> "en-US" when the model lists "en-US" (same rule as the host): equal, or one tag a prefix of the other at a
- *  subtag boundary, case-insensitive. */
-export function matchLanguage(want: string, langs: string[]): string | undefined {
-  const w = want.toLowerCase();
-  return langs.find((l) => l.toLowerCase() === w) ?? langs.find((l) => { const x = l.toLowerCase(); return x.startsWith(w + '-') || w.startsWith(x + '-'); });
 }
 
 /** Licences with use-based restrictions (OpenRAIL-M and the like) need accept_license: true before the model's first
@@ -334,7 +321,7 @@ export const TOOLS: ToolDef[] = [
       }
       if (!String(args.text).trim()) throw new ToolFailure('invalid_input', 'text is blank.', { hint: 'Pass the words to speak.' });
       const format: 'wav' | 'opus' | 'pcm' = args.format ?? 'wav';
-      if (args.language !== undefined && m.languages.length && !matchLanguage(args.language, m.languages)) {
+      if (args.language !== undefined && m.languages.length && !(await hostModule()).matchLanguage(args.language, m.languages)) {
         throw new ToolFailure('invalid_input', 'Model "' + m.id + '" does not list language "' + args.language + '".', { hint: 'Omit language to let the model detect it, or use one of valid.', valid: m.languages });
       }
       await requireLicence(m, args.accept_license);

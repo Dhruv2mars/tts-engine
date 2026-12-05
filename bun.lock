@@ -11,7 +11,6 @@
         "react-dom": "^19",
       },
       "devDependencies": {
-        "@echogarden/espeak-ng-emscripten": "0.3.5",
         "@huggingface/transformers": "4.3.2",
         "@types/node": "^26.6.11",
         "@types/react": "^19.3.3",
@@ -25,8 +24,6 @@
     },
   },
   "packages": {
-    "@echogarden/espeak-ng-emscripten": ["@echogarden/espeak-ng-emscripten@0.3.5", "", {}, "sha512-Izbkm7NWccwb//RKgOp1/0k21StKN1DFIn+K7GU1XN7n6pmSi4bsk/0tYUsgQbysC4GVyrVompNmLInU/BFE+A=="],
-
     "@emnapi/runtime": ["@emnapi/runtime@1.11.3", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA=="],
 
     "@huggingface/jinja": ["@huggingface/jinja@0.5.13", "", {}, "sha512-jM17MqFily1iyT/1LD3r5w8/CZiyapVB0+7vOw48PfVtzyKsXStmHE4jVTyDAD05Tqv3un1xrS9ILUU1ugQAYQ=="],

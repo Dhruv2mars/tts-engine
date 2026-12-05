@@ -8,12 +8,9 @@ Owner of this directory: the deploy agent (P3-D). Facts below were checked on 20
 | command | what it does |
 | --- | --- |
 | `deploy/deploy.sh` | `bun run vendor` (only if `public/vendor/` is empty and the script exists) -> `bun run build` (Vite, into `dist/`) -> `bun deploy/build.mjs` (assembles `.deploy/`) -> `bunx wrangler deploy` -> `bun deploy/smoke.mjs <url>` -> `bun bench/agent-e2e/run.mjs <url>` (if present) |
-| `deploy/deploy.sh --interim` | deploys the status page in `deploy/interim/` instead of `dist/` |
 | `deploy/deploy.sh --dry-run` | everything except the upload |
 | `bun deploy/test.mjs` | local end-to-end test on fixtures: fake `dist/` + packs -> build -> `wrangler dev` -> smoke (with headless Helium). `--current` tests whatever `.deploy/` holds; `--no-browser` skips Helium |
 | `bun deploy/smoke.mjs [url]` | smoke test of a live deploy (default: `url` in `deploy/config.json`) |
-
-Set the WebMCP origin-trial token in `deploy/config.json` (`webmcpOriginTrialToken`) or `WEBMCP_OT_TOKEN`.
 
 ## What `deploy/build.mjs` assembles
 
@@ -53,25 +50,13 @@ COEP is `require-corp` (`deploy/config.json` `coep`; matches P3-A's `docs/isolat
 - **Caching:** assets are cached across Cloudflare's network with tiered cache; default `Cache-Control: public, max-age=0, must-revalidate` plus ETag. Each version has its own asset manifest; a page from an older version can ask for a file the new version lacks (version skew). https://developers.cloudflare.com/workers/static-assets/ , https://developers.cloudflare.com/workers/versions-and-deployments/version-skew/
 - **Worker-first routing:** https://developers.cloudflare.com/workers/static-assets/binding/#run_worker_first ; subrequests: 50 per invocation on Free (the Worker makes one `ASSETS.fetch` per pack request). https://developers.cloudflare.com/workers/platform/limits/#subrequests
 
-**Do the packs fit?** Yes. Current deploy: 100 files, 356 MiB total; 19 pack files, 326.6 MiB, largest 24.0 MiB (limits: 25 MiB/file, 20,000 files). Pack shards are capped at 24 MiB by `tools/pack.mjs`, so any number of models fits until ~20,000 files.
+**Do the packs fit?** Yes. Build after the Indus wasm tier was removed: 90 files, 209.5 MiB total; 10 pack files, 161.7 MiB, largest 24.0 MiB (limits: 25 MiB/file, 20,000 files). Pack shards are capped at 24 MiB by `tools/pack.mjs`, so any number of models fits until ~20,000 files.
 
-**Request budget:** only `/packs/*` runs the Worker. One Indus Pocket install is 10 pack requests (gpu tier) or 9 (wasm tier), so 100,000/day is about 10,000 installs/day; past that, pack downloads get 429 until 00:00 UTC while the rest of the site keeps working. If that ever matters: serve non-range pack requests as plain assets (drop `run_worker_first`; loses 206 and immutable caching) or move to Workers Paid.
+**Request budget:** only `/packs/*` runs the Worker. One Indus Pocket install is 10 pack requests (gpu tier), so 100,000/day is about 10,000 installs/day; past that, pack downloads get 429 until 00:00 UTC while the rest of the site keeps working. If that ever matters: serve non-range pack requests as plain assets (drop `run_worker_first`; loses 206 and immutable caching) or move to Workers Paid.
 
 **R2:** not needed. The account already has R2 enabled (`bunx wrangler r2 bucket list`, read-only, shows one unrelated bucket); nothing was created.
 
 **Version skew:** pack ids carry a content hash; a redeploy with new packs removes the old ids, so a page opened before the deploy and installing during it can get 404 on an old pack file. A reload fixes it. If this becomes a problem, have `build.mjs` keep the previous deploy's packs for one version.
-
-## WebMCP origin trial (owner action; needs Google sign-in)
-
-The build injects `<meta http-equiv="origin-trial" content="TOKEN">` into every HTML file when a token is set; the smoke test then checks the tag. Steps for the owner:
-
-1. Open the WebMCP trial registration page: https://developer.chrome.com/origintrials/#/register_trial/4163014905550602241 (linked as "Origin trial" from https://developer.chrome.com/docs/ai/webmcp-updates ; all trials: https://developer.chrome.com/origintrials/#/trials/active). Sign in with your Google account.
-2. Web origin: `https://tts-engine.d2m.workers.dev`. Leave "match all subdomains" and "third-party matching" off. Expected usage: the default. Accept the terms, submit.
-3. Copy the token. Put it in `deploy/config.json` -> `"webmcpOriginTrialToken": "<token>"` (or run `WEBMCP_OT_TOKEN=<token> deploy/deploy.sh`). The token is public by design (it ships in the page); it only works on that origin.
-4. Run `deploy/deploy.sh`. Check: in stable Chrome, DevTools -> Application -> Frames -> top -> Origin Trials lists WebMCP as Valid, and `'modelContext' in document` is `true`.
-5. Tokens expire; Chrome emails a renewal link. Renew, replace the token, redeploy.
-
-(Helium, used by the tests, had no `document.modelContext` on the live page; P3-B's e2e drives WebMCP through its own path.)
 
 ## Cloudflare account footprint
 

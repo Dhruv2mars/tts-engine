@@ -2,7 +2,7 @@
 // Local model store. Each stored file is a "blob" named by its content: the sha256 (Hugging Face LFS files and pack
 // shards) or "git-<blob id>" (small Hugging Face files that are not in LFS). A blob shared by two models or tiers is
 // stored once. Install markers record which blobs make up an installed model tier.
-// Backend: OPFS (navigator.storage.getDirectory) when it works, else Cache Storage (files kept as 8 MiB segments).
+// Backend: OPFS (navigator.storage.getDirectory) only; installs need its sync access handles in workers.
 // Writes happen in a worker (install-worker.js) through sync access handles: bytes land in place as they stream in, so
 // an interrupted download resumes from what was flushed. Reads in a worker go straight into the caller's buffer.
 
@@ -12,38 +12,29 @@
 /** @typedef {{ model: string, tier: string, revision: string, bytes: number, keys: string[], info: any, entry: TierEntry, at: number }} Marker */
 
 const DIR = 'tts-engine';
-const CACHE = 'tts-engine-store';
-const SEG = 8 * 1024 * 1024; // Cache Storage segment size
 const inWorker = typeof globalThis.WorkerGlobalScope !== 'undefined';
-const blobUrl = (/** @type {string} */ key, /** @type {number | string} */ seg) => '/__tts-store/blobs/' + key + '/' + seg;
-const markUrl = (/** @type {string} */ name) => '/__tts-store/installed/' + name;
 
 export class Store {
-  /** @param {'opfs' | 'cache'} kind */
-  constructor(kind) { this.kind = kind; /** @type {any} */ this.blobs = null; /** @type {any} */ this.marks = null; }
+  constructor() { /** @type {any} */ this.blobs = null; /** @type {any} */ this.marks = null; }
 
-  /** @param {{ prefer?: 'opfs' | 'cache' }} [o] */
-  static async open(o = {}) {
-    if (o.prefer !== 'cache' && globalThis.navigator?.storage?.getDirectory) {
-      try {
-        const root = await (await navigator.storage.getDirectory()).getDirectoryHandle(DIR, { create: true });
-        const s = new Store('opfs');
-        s.blobs = await root.getDirectoryHandle('blobs', { create: true });
-        s.marks = await root.getDirectoryHandle('installed', { create: true });
-        const probe = await s.blobs.getFileHandle('.probe', { create: true });
-        // installs write through sync access handles in a worker; the page only reads, lists and deletes
-        if (inWorker ? 'createSyncAccessHandle' in probe : true) return s;
-      } catch { /* fall through to Cache Storage */ }
-    }
-    if (typeof caches === 'undefined') throw new Error('no local storage: neither OPFS nor Cache Storage is available');
-    return new Store('cache');
+  static async open() {
+    if (!globalThis.navigator?.storage?.getDirectory) throw new Error('no local storage: this browser has no Origin Private File System (navigator.storage.getDirectory), which tts-engine stores models in');
+    const s = new Store();
+    let probe;
+    try {
+      const root = await (await navigator.storage.getDirectory()).getDirectoryHandle(DIR, { create: true });
+      s.blobs = await root.getDirectoryHandle('blobs', { create: true });
+      s.marks = await root.getDirectoryHandle('installed', { create: true });
+      probe = await s.blobs.getFileHandle('.probe', { create: true });
+    } catch (e) { throw new Error('no local storage: the Origin Private File System is not usable here (' + String(/** @type {any} */ (e)?.message ?? e) + '; private windows may block it)'); }
+    // installs write through sync access handles in a worker; the page only reads, lists and deletes
+    if (inWorker && !('createSyncAccessHandle' in probe)) throw new Error('no local storage: this browser lacks OPFS sync access handles (FileSystemFileHandle.createSyncAccessHandle) in workers, which installs and loads need');
+    return s;
   }
 
   /** Size of a complete blob, or -1. @param {string} key */
   async size(key) {
-    if (this.kind === 'opfs') { try { return (await (await this.blobs.getFileHandle(key)).getFile()).size; } catch { return -1; } }
-    const r = await (await caches.open(CACHE)).match(blobUrl(key, 'meta'));
-    return r ? Number(r.headers.get('x-bytes') ?? -1) : -1;
+    try { return (await (await this.blobs.getFileHandle(key)).getFile()).size; } catch { return -1; }
   }
 
   /** @param {Part} p */
@@ -51,130 +42,66 @@ export class Store {
 
   /** Bytes of an interrupted download of this blob that are safely on disk (0 if none). @param {string} key */
   async partSize(key) {
-    if (this.kind === 'opfs') { try { return (await (await this.blobs.getFileHandle(key + '.part')).getFile()).size; } catch { return 0; } }
-    const c = await caches.open(CACHE);
-    let n = 0;
-    for (let i = 0; ; i++) { const r = await c.match(blobUrl(key, i)); if (!r) return n; n += Number(r.headers.get('x-bytes') ?? 0); }
+    try { return (await (await this.blobs.getFileHandle(key + '.part')).getFile()).size; } catch { return 0; }
   }
 
   /** Opens an append-only writer for a blob being downloaded (worker only for OPFS), positioned after the flushed part.
    *  close() commits it under its key: a blob that exists under its key is always whole.
    *  @param {string} key @param {number} from bytes already present (from partSize, or 0 to start over) */
   async writer(key, from) {
-    if (this.kind === 'opfs') {
-      const fh = await this.blobs.getFileHandle(key + '.part', { create: true });
-      const h = await fh.createSyncAccessHandle();
-      h.truncate(from);
-      let at = from, since = 0;
-      return {
-        /** @param {Uint8Array} d */
-        write: (d) => {
-          let off = 0;
-          while (off < d.length) off += h.write(off ? d.subarray(off) : d, { at: at + off });
-          at += d.length; since += d.length;
-          if (since >= 4 * 1024 * 1024) { h.flush(); since = 0; } // what a resume can keep
-        },
-        close: async () => { h.flush(); h.close(); await fh.move(key); },
-        abort: async () => { try { h.flush(); } finally { h.close(); } },
-      };
-    }
-    const c = await caches.open(CACHE);
-    let seg = Math.floor(from / SEG), pending = /** @type {Uint8Array[]} */ ([]), n = 0, total = from;
-    if (from % SEG) throw new Error('cache store resumes at segment boundaries only');
-    const flush = async () => {
-      if (!n) return;
-      const b = new Uint8Array(n); let o = 0; for (const p of pending) { b.set(p, o); o += p.length; }
-      await c.put(blobUrl(key, seg++), new Response(b, { headers: { 'x-bytes': String(n) } }));
-      pending = []; n = 0;
-    };
+    const fh = await this.blobs.getFileHandle(key + '.part', { create: true });
+    const h = await fh.createSyncAccessHandle();
+    h.truncate(from);
+    let at = from, since = 0;
     return {
       /** @param {Uint8Array} d */
-      write: async (d) => {
+      write: (d) => {
         let off = 0;
-        while (off < d.length) {
-          const take = Math.min(SEG - n, d.length - off);
-          pending.push(d.slice(off, off + take)); n += take; off += take; total += take;
-          if (n === SEG) await flush();
-        }
+        while (off < d.length) off += h.write(off ? d.subarray(off) : d, { at: at + off });
+        at += d.length; since += d.length;
+        if (since >= 4 * 1024 * 1024) { h.flush(); since = 0; } // what a resume can keep
       },
-      close: async () => { await flush(); await c.put(blobUrl(key, 'meta'), new Response('', { headers: { 'x-bytes': String(total) } })); },
-      abort: async () => { /* complete segments are kept for resume; the partial one is dropped */ },
-    };  }
+      close: async () => { h.flush(); h.close(); await fh.move(key); },
+      abort: async () => { try { h.flush(); } finally { h.close(); } },
+    };
+  }
 
   /** A reader for one blob: read(dest, at) fills dest from offset at. close() when done.
    *  @param {string} key */
   async reader(key) {
-    if (this.kind === 'opfs') {
-      const fh = await this.blobs.getFileHandle(key);
-      if (inWorker && 'createSyncAccessHandle' in fh) {
-        /** @type {any} */ let h;
-        try { h = await /** @type {any} */ (fh).createSyncAccessHandle({ mode: 'read-only' }); } catch { h = await /** @type {any} */ (fh).createSyncAccessHandle(); }
-        return {
-          size: h.getSize(),
-          /** @param {Uint8Array} dest @param {number} at */
-          read: async (dest, at) => {
-            let off = 0;
-            while (off < dest.length) { const n = h.read(dest.subarray(off), { at: at + off }); if (n <= 0) throw new Error('short read from local store'); off += n; }
-            return dest;
-          },
-          close: () => h.close(),
-        };
-      }
-      const f = await fh.getFile();
+    const fh = await this.blobs.getFileHandle(key);
+    if (inWorker && 'createSyncAccessHandle' in fh) {
+      /** @type {any} */ let h;
+      try { h = await /** @type {any} */ (fh).createSyncAccessHandle({ mode: 'read-only' }); } catch { h = await /** @type {any} */ (fh).createSyncAccessHandle(); }
       return {
-        size: f.size,
+        size: h.getSize(),
         /** @param {Uint8Array} dest @param {number} at */
-        read: async (dest, at) => { dest.set(new Uint8Array(await f.slice(at, at + dest.length).arrayBuffer())); return dest; },
-        close: () => {},
+        read: async (dest, at) => {
+          let off = 0;
+          while (off < dest.length) { const n = h.read(dest.subarray(off), { at: at + off }); if (n <= 0) throw new Error('short read from local store'); off += n; }
+          return dest;
+        },
+        close: () => h.close(),
       };
     }
-    const c = await caches.open(CACHE);
-    const meta = await c.match(blobUrl(key, 'meta'));
-    if (!meta) throw new Error('blob ' + key.slice(0, 16) + ' missing from Cache Storage; reinstall the model');
+    const f = await fh.getFile();
     return {
-      size: Number(meta.headers.get('x-bytes')),
+      size: f.size,
       /** @param {Uint8Array} dest @param {number} at */
-      read: async (dest, at) => {
-        let off = 0;
-        while (off < dest.length) {
-          const pos = at + off, seg = Math.floor(pos / SEG), r = await c.match(blobUrl(key, seg));
-          if (!r) throw new Error('blob segment missing; reinstall the model');
-          const b = new Uint8Array(await r.arrayBuffer()), from = pos - seg * SEG, take = Math.min(b.length - from, dest.length - off);
-          dest.set(b.subarray(from, from + take), off); off += take;
-        }
-        return dest;
-      },
+      read: async (dest, at) => { dest.set(new Uint8Array(await f.slice(at, at + dest.length).arrayBuffer())); return dest; },
       close: () => {},
     };
   }
 
   /** Removes a blob and any partial download of it. @param {string} key */
   async remove(key) {
-    if (this.kind === 'opfs') {
-      for (const n of [key, key + '.part']) await this.blobs.removeEntry(n).catch(() => {});
-      return;
-    }
-    const c = await caches.open(CACHE);
-    for (const req of await c.keys()) if (new URL(req.url).pathname.startsWith('/__tts-store/blobs/' + key + '/')) await c.delete(req);
+    for (const n of [key, key + '.part']) await this.blobs.removeEntry(n).catch(() => {});
   }
 
   /** Every stored blob: key -> bytes. Partial downloads are listed as "<key>.part". */
   async list() {
     /** @type {Map<string, number>} */ const out = new Map();
-    if (this.kind === 'opfs') {
-      for await (const [name, h] of this.blobs.entries()) if (h.kind === 'file' && name !== '.probe') out.set(name, (await h.getFile()).size);
-      return out;
-    }
-    const c = await caches.open(CACHE);
-    /** @type {Map<string, number>} */ const parts = new Map();
-    for (const req of await c.keys()) {
-      const p = new URL(req.url).pathname;
-      if (!p.startsWith('/__tts-store/blobs/')) continue;
-      const [key, seg] = p.slice('/__tts-store/blobs/'.length).split('/');
-      const r = await c.match(req), n = Number(r?.headers.get('x-bytes') ?? 0);
-      if (seg === 'meta') out.set(key, n); else parts.set(key, (parts.get(key) ?? 0) + n);
-    }
-    for (const [k, n] of parts) if (!out.has(k)) out.set(k + '.part', n);
+    for await (const [name, h] of this.blobs.entries()) if (h.kind === 'file' && name !== '.probe') out.set(name, (await h.getFile()).size);
     return out;
   }
 
@@ -184,40 +111,26 @@ export class Store {
   /** @param {Marker} m */
   async mark(m) {
     const body = JSON.stringify(m);
-    if (this.kind === 'opfs') {
-      const fh = await this.marks.getFileHandle(this.markName(m.model, m.tier), { create: true });
-      if ('createWritable' in fh) { const w = await fh.createWritable(); await w.write(body); await w.close(); }
-      else { const h = await fh.createSyncAccessHandle(); try { const b = new TextEncoder().encode(body); h.truncate(0); h.write(b, { at: 0 }); h.flush(); } finally { h.close(); } }
-      return;
-    }
-    await (await caches.open(CACHE)).put(markUrl(this.markName(m.model, m.tier)), new Response(body));
+    const fh = await this.marks.getFileHandle(this.markName(m.model, m.tier), { create: true });
+    if ('createWritable' in fh) { const w = await fh.createWritable(); await w.write(body); await w.close(); }
+    else { const h = await fh.createSyncAccessHandle(); try { const b = new TextEncoder().encode(body); h.truncate(0); h.write(b, { at: 0 }); h.flush(); } finally { h.close(); } }
   }
 
   /** @param {string} model @param {string} tier @returns {Promise<Marker | null>} */
   async marker(model, tier) {
-    try {
-      if (this.kind === 'opfs') return JSON.parse(await (await (await this.marks.getFileHandle(this.markName(model, tier))).getFile()).text());
-      const r = await (await caches.open(CACHE)).match(markUrl(this.markName(model, tier)));
-      return r ? JSON.parse(await r.text()) : null;
-    } catch { return null; }
+    try { return JSON.parse(await (await (await this.marks.getFileHandle(this.markName(model, tier))).getFile()).text()); } catch { return null; }
   }
 
   /** @returns {Promise<Marker[]>} */
   async markers() {
     /** @type {Marker[]} */ const out = [];
-    if (this.kind === 'opfs') {
-      for await (const [, h] of this.marks.entries()) if (h.kind === 'file') { try { out.push(JSON.parse(await (await h.getFile()).text())); } catch { /* torn marker */ } }
-      return out;
-    }
-    const c = await caches.open(CACHE);
-    for (const req of await c.keys()) if (new URL(req.url).pathname.startsWith('/__tts-store/installed/')) { const r = await c.match(req); if (r) out.push(JSON.parse(await r.text())); }
+    for await (const [, h] of this.marks.entries()) if (h.kind === 'file') { try { out.push(JSON.parse(await (await h.getFile()).text())); } catch { /* torn marker */ } }
     return out;
   }
 
   /** @param {string} model @param {string} tier */
   async unmark(model, tier) {
-    if (this.kind === 'opfs') { await this.marks.removeEntry(this.markName(model, tier)).catch(() => {}); return; }
-    await (await caches.open(CACHE)).delete(markUrl(this.markName(model, tier)));
+    await this.marks.removeEntry(this.markName(model, tier)).catch(() => {});
   }
 }
 
@@ -256,11 +169,11 @@ export class TierFiles {
 
   /** Random access that outlives init: read(offset, dest) is synchronous (sync access handles on OPFS in a worker), so an
    *  engine can pull a few bytes per request (e.g. embedding rows) instead of holding a table. close() releases the
-   *  handles. On Cache Storage, or outside a worker, the file is read once into memory (no sync API there).
+   *  handles. Outside a worker the file is read once into memory (no sync API there).
    *  @param {string} path @returns {Promise<{ read(offset: number, dest: ArrayBufferView): void, close(): void }>} */
   async rows(path) {
     const f = this.file(path);
-    if (this.store.kind === 'opfs' && inWorker) {
+    if (inWorker) {
       const parts = [];
       let start = 0;
       try {

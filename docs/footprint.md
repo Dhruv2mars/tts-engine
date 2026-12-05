@@ -1,17 +1,20 @@
 # Footprint: what the engines cost the machine, before and after
 
-Everything here is measured by `bench/footprint/run.mjs` in headless Helium on an M1 (unified memory), as **MiB above a blank
+Everything here was measured by the footprint harness (removed once the study ended; it is in git history up to
+commit 04ce2dc) in headless Helium on an M1 (unified memory), as **MiB above a blank
 page in the same browser session**, summed over the whole browser process tree (browser, renderer, GPU, utility processes;
 the extension renderer and the tracing utility are excluded because they belong to the browser, not the page). On unified
 memory the GPU process's physical footprint includes the WebGPU buffers, so "memory" below is the honest total: CPU heap,
-WASM heaps and GPU buffers together. Results are in `bench/footprint/results.jsonl` (one JSON line per run); this table is
-`bun bench/footprint/table.mjs`.
+WASM heaps and GPU buffers together.
+
+Since the study, the product dropped the Indus Pocket `wasm` tier (its warm speak was within 1.04x of `stock` on the
+selftest sentence, so CPU-only browsers now run `stock`) and URL mode (`/?tool=...`). Rows for both are kept as measured.
 
 ## What "resources" means here
 
 | metric | how it is measured |
 |---|---|
-| memory (MiB) | `proc_pid_rusage` phys_footprint per process (`bench/footprint/lib/tree.c`), sampled every 100 ms, minus the same tree on about:blank |
+| memory (MiB) | `proc_pid_rusage` phys_footprint per process, sampled every 100 ms, minus the same tree on about:blank |
 | GPU buffers (MiB) | the engine's own accounting of live `GPUBuffer` bytes |
 | JS heap | CDP `Runtime.getHeapUsage` per target (page + workers) |
 | CPU | core-seconds from rusage; idle CPU % = core-seconds / wall over the idle window, page processes plus browser process |
@@ -23,7 +26,7 @@ back-to-back generates (peak, mean, growth first-to-last); unload; then 20 s of 
 agree within about 5% on loaded-idle and peak (observed spread: 1 to 2%). Timing (warm 30 s time, first-call latency) is
 taken under the bench lock.
 
-Pages: **prototype app** (`$P/app`, the baseline the owner measured) and the **lab page** (`bench/footprint/lab/`, a bare
+Pages: **prototype app** (`$P/app`, the baseline the owner measured) and the **lab page** (a bare
 page that loads the same engines from `public/engine/` through a worker with OPFS storage, so the engine's own cost is
 visible without the app's UI). `base-lab-*` runs use a frozen copy of the engines as they were before this work.
 
@@ -159,7 +162,7 @@ WASM tier: `mimiBlock: 8` (decoder runs 8 frames per call), PCM SNR 158.7 dB aga
 ## Product: the real app, driven like an agent
 
 The rows above run the engines on the lab page. These run the shipped app (`vite build` output, served from `dist/` with
-the same COOP/COEP headers) through `bench/footprint/product.sh`: `run.mjs --target=host --site=<build>`, same protocol and
+the same COOP/COEP headers) through the same harness, same protocol and
 pass lines (60 s idle after load, ten 30 s generates on seeds 1051/2047/3089 for Indus, two for the stock models as in their
 baselines, 20 s post-idle, unload), MiB above about:blank. Each config starts from a seeded Helium profile with the model
 already in OPFS, so no row measures a download. WASM rows run Helium with `--disable-gpu`. Three modes:
@@ -169,7 +172,7 @@ already in OPFS, so no row measures a download. WASM rows run Helium with `--dis
 - URL mode, one page load per call (`/?tool=speak&…`, `delivery=inline`), each call a fresh document in the same tab.
 
 "product at task start" is the build as it was before this work (frozen in `/tmp/p3f/before-dist`); it already unloaded
-after 5 s idle (`idleUnloadMs`), but without the released state, per-request policy, page-hide release or URL-mode free.
+after 5 s idle, but without the released state, per-request policy, page-hide release or URL-mode free.
 Kokoro rows use P3-E's Kokoro adapter and recipe as they were in the tree.
 
 | model | tier | page | runs | loaded-idle MiB | peak working MiB | GPU buffers MiB | idle CPU % core | J / audio-s | after unload MiB (vs open) | warm 30 s time s | first-call extra ms |
@@ -237,7 +240,7 @@ start, so the app path, not this change), WASM 3552 ms against 3596 ms (−1.2%)
 | `resources()` on a released model | would spawn a worker to answer | answers from the host's records, 0 bytes |
 | Page open | the app page costs +9 to +13 MiB over a blank page at open (a blank HTML page: +3 to +5) | none left to cut on agent paths: the boot chunk, tool table and service worker |
 | Released residue | +14 to +18 MiB renderer allocator slack after the workers end, same in the lab page; +3 to +4 MiB per release/reload cycle, returned by the next GC | not reachable from the page |
-| The interface itself | `/` costs +28 MiB renderer and +7 to +9 MiB GPU process at open (130 DOM nodes, 5 MB JS heap; compositor layers and fonts) | none: it is the UI a person asked for; agents should use `/?ui=0` or URL mode |
+| The interface itself | `/` costs +28 MiB renderer and +7 to +9 MiB GPU process at open (130 DOM nodes, 5 MB JS heap; compositor layers and fonts) | none: it is the UI a person asked for; agents should use `/?ui=0` |
 
 So in the agent path the app costs about 10 MiB of page plus the same release residue as the lab page: GPU loaded-idle
 18 MiB against the lab's 7, WASM 46 against 29.
@@ -270,7 +273,7 @@ slower; its released twins at 3.8 and 7.1 read 3.68 and 3.64 s.
 
 ## Requests to the host owner
 
-`bench/footprint/HOST-REQUESTS.md`: release 5 s after the last request and report the reload time (the lever behind the 95x
+Release 5 s after the last request and report the reload time (the lever behind the 95x
 and 47x rows), call `dispose()` on unload, `TierFiles.rows()` for the LUT, pass `mimiBlock: 8` for the WASM tier, and
 answer `resources()` without spawning a worker.
 
@@ -278,7 +281,7 @@ answer `resources()` without spawning a worker.
 
 - Kokoro and Supertonic: no engine-level work (host-owned adapters); their product rows measure the release policy.
 - Product UI rows were measured before the interface stopped asking `resources()` for `measureUserAgentSpecificMemory`
-  (`resources({ agentMemory: false })`, a fix for the Resources readout lagging the idle release); agent-path rows are
+  (`resources()` is fast by default now, a fix for the Resources readout lagging the idle release); agent-path rows are
   unaffected, UI rows can only get cheaper.
 - Product rows are one build each (`/tmp/p3f/after-dist`, `/tmp/p3f/before-dist`); the task-start rows are one run, the
   others two.
@@ -290,16 +293,3 @@ answer `resources()` without spawning a worker.
 - Energy is idle-subtracted package power from macmon on a machine shared with other agents (load average up to 20 in some
   windows); J per audio-second agrees within about 7% between runs.
 - WASM growth over ten generates misses the 2% line in the released configuration (see above).
-
-## Reproduce
-
-```sh
-cd $P/app   # the bench lock lives here
-bun bench/lock.mjs -- bash $R/bench/footprint/baseline.sh
-bun bench/lock.mjs -- bash $R/bench/footprint/after.sh
-bun bench/lock.mjs -- bash $R/bench/footprint/after-wasm.sh
-bun $R/bench/footprint/table.mjs
-vite build && cp -R dist /tmp/p3f/after-dist   # product rows: a frozen build
-bun bench/lock.mjs -- bash $R/bench/footprint/product.sh
-bun $R/bench/footprint/table.mjs --product
-```

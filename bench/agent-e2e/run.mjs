@@ -1,12 +1,9 @@
 // Agent end-to-end test: drives the page in headless Helium the way an agent would, on a fresh profile per
 // interface and GPU setting, and checks every interface returns working audio and the same JSON shapes.
 //   bridge  UI SDK agent bridge (window.uiAgent): add a model by repo id, install, speak, read the result, save the file
-//   webmcp  explicit WebMCP tools invoked over the CDP WebMCP domain (Helium needs --enable-features=WebMCP),
-//           plus UI SDK's own snapshot/act tools over WebMCP
 //   js      window.ttsEngineTools.call on /?ui=0
-//   url     URL mode (/?tool=...) with delivery=download; also proves the UI bundle is never fetched
 //
-// Usage: bun bench/agent-e2e/run.mjs [baseUrl] [--dev] [--mock] [--gpu=on,off] [--paths=bridge,webmcp,js,url]
+// Usage: bun bench/agent-e2e/run.mjs [baseUrl] [--dev] [--gpu=on,off] [--paths=bridge,js]
 //        [--model=<repo>] [--unsupported=<repo>] [--json=out.json]
 // Without baseUrl it runs `bun run build` and serves dist/ statically with the isolation headers (vite preview);
 // --dev uses the Vite dev server instead (its first visit can reload the page while it optimizes dependencies).
@@ -18,17 +15,15 @@ import { siteDocs } from '../../vite.config.ts'; // renderDocs() plus the shell/
 
 const argv = process.argv.slice(2);
 const opt = (k, d) => argv.find((a) => a.startsWith('--' + k + '='))?.slice(k.length + 3) ?? d;
-const mock = argv.includes('--mock');
 const gpus = opt('gpu', 'on,off').split(',');
-const paths = opt('paths', 'bridge,webmcp,js,url').split(',');
-const UNSUPPORTED = opt('unsupported', mock ? 'someone/pytorch-only' : 'suno/bark-small');
-const ALIAS = mock ? null : { from: 'hexgrad/Kokoro-82M', to: 'onnx-community/Kokoro-82M-v1.0-ONNX' };
+const paths = opt('paths', 'bridge,js').split(',');
+const UNSUPPORTED = opt('unsupported', 'suno/bark-small');
+const ALIAS = { from: 'hexgrad/Kokoro-82M', to: 'onnx-community/Kokoro-82M-v1.0-ONNX' };
 const KOKORO = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 const RAIL = 'Supertone/supertonic-3'; // OpenRAIL-M: first download needs accept_license
 const RELEASE_WAIT_MS = 20_000; // default releaseAfterMs is 5000; the release takes under a second, and the UI's Resources readout can lag up to 8 s (resources() waits for measureUserAgentSpecificMemory)
 const CALL_MS = 15 * 60_000;
 const TEXT = 'The quick brown fox jumps over the lazy dog. Agents can fetch speech from this page.';
-const UI_CHUNK = /\/src\/ui\/|\/assets\/main-[^/]*\.js|node_modules\/\.vite\/deps\/react|\/react-dom/;
 
 let base = argv.find((a) => !a.startsWith('--'));
 let server = null;
@@ -43,7 +38,6 @@ if (!base) {
   base = server.url;
 }
 base = base.replace(/\/$/, '');
-const q = (extra = '') => '/?' + [mock ? 'mock=1' : '', extra].filter(Boolean).join('&');
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 
 function declaredRate(b, format) {
@@ -101,77 +95,18 @@ function watch(page, row) {
   return page;
 }
 
-/** WebMCP client over the DevTools protocol, the way an agent harness calls page tools. */
-async function webmcpClient(context, page) {
-  const cdp = await context.newCDPSession(page);
-  const tools = new Map(), waiting = new Map(), early = new Map();
-  cdp.on('WebMCP.toolsAdded', (e) => { for (const t of e.tools) tools.set(t.name, t); });
-  cdp.on('WebMCP.toolsRemoved', (e) => { for (const t of e.tools ?? []) tools.delete(t.name); });
-  cdp.on('WebMCP.toolResponded', (e) => { const w = waiting.get(e.invocationId); if (w) w(e); else early.set(e.invocationId, e); });
-  await cdp.send('WebMCP.enable');
-  const frameId = (await cdp.send('Page.getFrameTree')).frameTree.frame.id;
-  return {
-    tools,
-    async ready(n) { const t0 = Date.now(); while (tools.size < n && Date.now() - t0 < 15_000) await T(100); return [...tools.keys()].sort(); },
-    async call(name, input) {
-      const t = tools.get(name);
-      if (!t) throw new Error('tool ' + name + ' not registered over WebMCP');
-      const { invocationId } = await cdp.send('WebMCP.invokeTool', { frameId, ...(t.toolId ? { toolId: t.toolId } : { toolName: name }), input });
-      const e = early.get(invocationId) ?? await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(name + ' timed out')), CALL_MS);
-        waiting.set(invocationId, (ev) => { clearTimeout(timer); resolve(ev); });
-      });
-      if (e.status !== 'Completed') return { ok: false, error: { code: 'webmcp_' + e.status, message: e.errorText } };
-      return typeof e.output === 'string' ? JSON.parse(e.output) : e.output;
-    },
-  };
-}
-
 async function runPath(path, gpu) {
   const row = { path, gpu: gpu ? 'on' : 'off', checks: {}, notes: [], consoleErrors: [] };
   const pass = (k, fails) => { row.checks[k] = fails.length ? 'FAIL: ' + fails.join('; ') : 'ok'; };
   const downloads = await mkdtemp(tmpdir() + '/tts-e2e-dl-');
-  const b = await launch({ gpu, downloads, args: path === 'webmcp' ? ['--enable-features=WebMCP'] : [] });
+  const b = await launch({ gpu, downloads });
   try {
     const page = watch(await b.page(), row);
     let call;
-    if (path === 'url') {
-      await open(page, base + q('ui=0'));
-      call = async (name, args, { network } = {}) => {
-        const p = watch(await b.context.newPage(), row);
-        const urls = [];
-        p.on('request', (r) => urls.push(r.url()));
-        const params = new URLSearchParams({ tool: name, ...Object.fromEntries(Object.entries(args).map(([k, v]) => [k, String(v)])) });
-        if (mock) params.set('mock', '1');
-        const dl = name === 'speak' && args.delivery === 'download' ? p.waitForEvent('download', { timeout: CALL_MS }) : null;
-        await p.goto(base + '/?' + params);
-        await p.waitForFunction(() => ['done', 'error'].includes(document.documentElement.dataset.toolState ?? ''), null, { timeout: CALL_MS });
-        const res = JSON.parse((await p.locator('#tool-result').textContent()) ?? 'null');
-        const ms = Number(await p.evaluate(() => document.documentElement.dataset.toolMs ?? NaN)); // the call, without the page load
-        const after = name === 'speak' ? await p.evaluate(() => window.ttsEngine?.resources?.().then((r) => ({ loaded: r.loaded, mem: r.memory.gpuBytes + r.memory.wasmHeapBytes }))).catch(() => null) : null;
-        const freed = after ? after.loaded.length === 0 && after.mem === 0 : undefined;
-        if (network) network.push(...urls);
-        if (!dl || !res?.ok) { await p.close(); return { res, after, freed, ms }; }
-        const d = await dl;
-        const file = downloads + '/' + d.suggestedFilename();
-        await d.saveAs(file);
-        if (d.suggestedFilename() !== res.filename) row.notes.push('download name ' + d.suggestedFilename() + ' != ' + res.filename);
-        await p.close();
-        return { res, after, freed, ms, bytes: new Uint8Array(await readFile(file)) };
-      };
-    } else if (path === 'js') {
-      await open(page, base + q('ui=0'));
+    if (path === 'js') {
+      await open(page, base + '/?ui=0');
       await page.waitForFunction(() => window.ttsEngineTools, null, { timeout: 60_000 });
       call = async (name, args) => page.evaluate(async ([n, a]) => { const t0 = performance.now(); const res = await window.ttsEngineTools.call(n, a); return { res, ms: performance.now() - t0 }; }, [name, args]);
-    } else if (path === 'webmcp') {
-      await open(page, base + q());
-      const reg = await page.waitForFunction(() => window.ttsEngineWebMcp, null, { timeout: 30_000 }).then((h) => h.jsonValue());
-      if (reg.api !== 'document') throw new Error('no document.modelContext in this browser: ' + JSON.stringify(reg));
-      await page.waitForFunction(() => window.uiAgent, null, { timeout: 30_000 });
-      const client = await webmcpClient(b.context, page);
-      row.notes.push('webmcp tools: ' + (await client.ready(10)).join(','));
-      call = async (name, args) => { const t0 = Date.now(); const res = await client.call(name, args); return { res, ms: Date.now() - t0 }; };
-      row.webmcp = client;
     } else if (path === 'bridge') {
       return await runBridge(b, page, row, downloads);
     }
@@ -183,52 +118,33 @@ async function runPath(path, gpu) {
     if (!featured) return row;
     row.notes.push('model ' + featured.id + ', activeTier ' + featured.activeTier);
     await fixChecks(path, call, page, row, pass, featured);
-    const format = path === 'url' && !mock ? 'opus' : 'wav';
-    const delivery = path === 'url' ? 'download' : 'inline';
+    const format = 'wav', delivery = 'inline';
     const t0 = Date.now();
     const s1 = await call('speak', { model: featured.id, text: TEXT, seed: 42, format, delivery });
     row.notes.push('cold speak ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s, tier ' + s1.res?.tier + ', ' + s1.res?.bytes + ' bytes');
-    const bytes1 = s1.bytes ?? new Uint8Array(Buffer.from(s1.res?.base64 ?? '', 'base64'));
+    const bytes1 = new Uint8Array(Buffer.from(s1.res?.base64 ?? '', 'base64'));
     pass('speak', await checkAudio(s1.res, bytes1, { text: TEXT, format, sampleRate: featured.sampleRate }, page));
     if (!gpu && s1.res?.tier === 'gpu') pass('cpu tier with GPU off', ['tier gpu']);
-    const network = [];
-    const s2 = await call('speak', { model: featured.id, text: TEXT, seed: 42, format, delivery }, { network });
+    const s2 = await call('speak', { model: featured.id, text: TEXT, seed: 42, format, delivery });
     pass('same seed = same sha256', s2.res?.ok && s2.res.sha256 === s1.res?.sha256 ? [] : ['second ' + s2.res?.sha256 + ' vs ' + s1.res?.sha256]);
     // Idle release (default 5 s): the model is freed and listed as released; the next request reloads it and says so.
-    // URL mode: each call is its own page, so the check runs inside one URL-mode page that is kept open.
     {
-      let probe = call, keep = null;
-      if (path === 'url') {
-        keep = watch(await b.context.newPage(), row);
-        // releaseAfterMs given: URL mode otherwise frees the model before it reports done (checked below as well)
-        const params = new URLSearchParams({ tool: 'speak', model: featured.id, text: TEXT, seed: '42', format, delivery: 'url', releaseAfterMs: '1500', ...(mock ? { mock: '1' } : {}) });
-        await keep.goto(base + '/?' + params);
-        await keep.waitForFunction(() => ['done', 'error'].includes(document.documentElement.dataset.toolState ?? ''), null, { timeout: CALL_MS });
-        probe = async (n, a) => ({ res: await keep.evaluate(([n, a]) => window.ttsEngineTools.call(n, a), [n, a]) });
-      }
       const rowOf = (r) => r?.res?.resources?.loaded?.find((l) => l.model === featured.id);
       let rel = null;
-      for (const t0 = Date.now(); Date.now() - t0 < RELEASE_WAIT_MS; await T(500)) { rel = await probe('get_resources', {}); if (rowOf(rel)?.state === 'released') break; }
+      for (const t0 = Date.now(); Date.now() - t0 < RELEASE_WAIT_MS; await T(500)) { rel = await call('get_resources', {}); if (rowOf(rel)?.state === 'released') break; }
       const rr = rowOf(rel);
-      const s3 = await probe('speak', { model: featured.id, text: TEXT, seed: 42, format, delivery: path === 'url' ? 'url' : delivery, releaseAfterMs: 60_000 });
-      const after = rowOf(await probe('get_resources', {}));
+      const s3 = await call('speak', { model: featured.id, text: TEXT, seed: 42, format, delivery, releaseAfterMs: 60_000 });
+      const after = rowOf(await call('get_resources', {}));
       const t = s3.res?.timings;
       pass('idle release: released -> reload -> loaded', rr?.state === 'released' && rr.gpuBytes === 0 && rr.wasmHeapBytes === 0 && memSum(rel.res.resources) === 0
         && s3.res?.ok && t?.reload === true && t.loadMs > 0 && s3.res.sha256 === s1.res?.sha256 && after?.state === 'loaded' && after.releaseAfterMs === 60_000
         ? [] : [JSON.stringify({ released: rr, mem: rel?.res?.resources?.memory, speak: s3.res?.ok ? { reload: t?.reload, loadMs: t?.loadMs, same: s3.res.sha256 === s1.res?.sha256 } : s3.res?.error, after }).slice(0, 400)]);
       if (rr) row.notes.push('released after idle; reload ' + Math.round(t?.loadMs ?? -1) + ' ms (last load ' + rr.loadMs + ' ms)');
-      await keep?.close();
     }
     if (ALIAS) {
       const al = await call('resolve_model', { model: ALIAS.from });
       pass('canonical alias resolves', al.res?.ok && al.res.model?.id === ALIAS.to && al.res.model.resolvedFrom === ALIAS.from && al.res.model.runnable && String(al.res.model.aliasNote ?? '').length > 15
         ? [] : [JSON.stringify(al.res).slice(0, 300)]);
-    }
-    if (path === 'url') {
-      const ui = network.filter((u) => UI_CHUNK.test(u));
-      pass('URL mode loads no UI bundle (warm)', ui.length ? ui.slice(0, 3) : []);
-      pass('URL mode speak frees the model before done', s2.res?.ok && s2.freed === true ? [] : ['resources after done: ' + JSON.stringify(s2.after).slice(0, 200)]);
-      row.notes.push('warm URL-mode requests: ' + network.filter((u) => u.startsWith(base)).map((u) => u.slice(base.length).split('?')[0]).join(' '));
     }
     const rs = await call('resolve_model', { model: UNSUPPORTED });
     const reason = rs.res?.ok ? rs.res.model?.unsupportedReason : rs.res?.error?.message;
@@ -251,16 +167,8 @@ async function runPath(path, gpu) {
     if (!gpu && r1?.backend?.webgpu) pass('WebGPU off', ['host reports webgpu true']);
     const ul = await call('unload_model', { model: featured.id });
     const r2 = ul.res?.resources;
-    if (path === 'url') pass('unload_model (own page: nothing loaded)', ul.res?.ok && r2 && r2.loaded.length === 0 ? [] : [JSON.stringify(ul.res).slice(0, 300)]);
-    else pass('unload_model frees', ul.res?.ok && memSum(r1) > 0 && memSum(r2) < memSum(r1) && !r2.loaded.some((l) => l.model === featured.id)
+    pass('unload_model frees', ul.res?.ok && memSum(r1) > 0 && memSum(r2) < memSum(r1) && !r2.loaded.some((l) => l.model === featured.id)
       ? [] : ['before ' + memSum(r1) + ' after ' + memSum(r2) + ' ' + JSON.stringify(r2?.loaded)]);
-    if (path === 'webmcp') {
-      const snap = await call('snapshot', {});
-      const arr = Array.isArray(snap.res) ? snap.res : [];
-      const a = await call('act', { steps: [{ ref: 'Text', action: 'setValue', args: ['Set over WebMCP.'] }] });
-      const after = await page.evaluate(() => window.uiAgent.snapshot().find((c) => c.label === 'Text')?.value);
-      pass('UI SDK snapshot/act over WebMCP', arr.some((c) => c.label === 'Speech result') && a.res?.ok && after === 'Set over WebMCP.' ? [] : [JSON.stringify(a.res).slice(0, 200)]);
-    }
   } catch (e) {
     row.checks.run = 'FAIL: ' + String(e.message).split('\n')[0].slice(0, 300);
   } finally {
@@ -274,13 +182,12 @@ async function runPath(path, gpu) {
 async function fixChecks(path, call, page, row, pass, featured) {
   const g = await call('get_resources', {});
   pass('get_resources fast (< 500 ms)', g.res?.ok && Number.isFinite(g.ms) && g.ms < 500 && g.res.resources?.memory?.agentBytes === null ? [] : ['ms ' + g.ms + ' ' + JSON.stringify(g.res).slice(0, 200)]);
-  row.notes.push('get_resources ' + Math.round(g.ms) + ' ms' + (path === 'webmcp' ? ' (round trip over CDP)' : path === 'url' ? ' (in the page, without the page load)' : ''));
+  row.notes.push('get_resources ' + Math.round(g.ms) + ' ms');
   row.expectMissing = true;
   const miss = await call('resolve_model', { model: 'missing/no-such-model-' + Date.now() });
   await T(300);
   row.expectMissing = false;
   pass('resolve_model missing repo -> unknown_model', miss.res?.ok === false && miss.res.error?.code === 'unknown_model' && miss.res.error.valid?.includes(featured.id) ? [] : [JSON.stringify(miss.res).slice(0, 300)]);
-  if (mock) return;
   const rr = await call('resolve_model', { model: RAIL });
   const lr = await call('install_model', { model: RAIL });
   const e = lr.res?.error;
@@ -352,7 +259,7 @@ async function jsHeavyChecks(page, row, pass) {
 /** The UI SDK bridge path: what an agent does through snapshot/act, as a person would through the page. */
 async function runBridge(b, page, row, downloads) {
   const pass = (k, fails) => { row.checks[k] = fails.length ? 'FAIL: ' + fails.join('; ') : 'ok'; };
-  await open(page, base + q());
+  await open(page, base + '/');
   await page.waitForFunction(() => window.uiAgent && document.documentElement.dataset.engineState === 'ready', null, { timeout: 60_000 });
   const act = (steps) => page.evaluate((s) => window.uiAgent.act({ steps: s }), steps);
   const read = (label) => page.evaluate((l) => window.uiAgent.snapshot().find((c) => c.label === l), label);
@@ -362,7 +269,7 @@ async function runBridge(b, page, row, downloads) {
   if (!featured) { pass('featured model', ['none']); return row; }
   const gr = await page.evaluate(async () => { const t0 = performance.now(); const r = await window.ttsEngineTools.call('get_resources', {}); return { ok: r.ok, ms: performance.now() - t0 }; });
   pass('get_resources fast (< 500 ms)', gr.ok && gr.ms < 500 ? [] : [JSON.stringify(gr)]);
-  if (!mock) {
+  {
     // Cancel through the interface: the download stops without a page reload, keeps what it fetched, and Install resumes.
     await page.evaluate((id) => { window.__noReload = true; window.__dl = 0; window.ttsEngine.on((e) => { if (e.type === 'install-progress' && e.progress.modelId === id) window.__dl = e.progress.loadedBytes; }); }, KOKORO);
     await act([{ ref: 'Repo id', action: 'setValue', args: [KOKORO] }, { ref: 'Look up', action: 'press' }]);
@@ -443,15 +350,14 @@ const rows = [];
 try {
   for (const g of gpus) for (const p of paths) {
     const row = await runPath(p, g === 'on');
-    delete row.webmcp;
     rows.push(row);
     console.error('[' + p + ' gpu ' + g + '] ' + JSON.stringify(row));
   }
 } finally { await server?.stop(); }
 
-const label = { bridge: 'UI SDK bridge', webmcp: 'WebMCP', js: 'JS API', url: 'URL mode + download' };
+const label = { bridge: 'UI SDK bridge', js: 'JS API' };
 const keys = [...new Set(rows.flatMap((r) => Object.keys(r.checks)))];
-console.log('\nbase ' + base + (mock ? ' (mock host)' : '') + '\n');
+console.log('\nbase ' + base + '\n');
 console.log('| interface | GPU | result | checks passed | console errors |');
 console.log('| --- | --- | --- | --- | --- |');
 let failed = 0;
@@ -468,5 +374,5 @@ for (const r of rows) {
   for (const n of r.notes) console.log('  note: ' + n);
 }
 const jsonOut = opt('json', '');
-if (jsonOut) await Bun.write(jsonOut, JSON.stringify({ base, mock, rows }, null, 2));
+if (jsonOut) await Bun.write(jsonOut, JSON.stringify({ base, rows }, null, 2));
 process.exit(failed ? 1 : 0);

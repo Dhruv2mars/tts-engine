@@ -4,7 +4,7 @@
  "repo": "sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8",
  "revision": "c97aa3318cda8c1578cd4c38e96ac75d3c57094d",
  "title": "Indus Pocket TTS (Inaya)",
- "description": "Hindi and Hinglish speech, one voice (Inaya). Six-layer Pocket TTS finetune; 24 kHz. Accelerated packs for WebGPU and WASM threads.",
+ "description": "Hindi and Hinglish speech, one voice (Inaya). Six-layer Pocket TTS finetune; 24 kHz. Accelerated pack for WebGPU.",
  "frontend": "SentencePiece tokenizer (tokenizer.model) with the Pocket TTS prompt preparation in engine/text.js; no phonemizer.",
  "languages": [
   "hi",
@@ -21,7 +21,7 @@
   }
  ],
  "sampleRate": 24000,
- "attribution": "Original model: Indus-Labs/indus-pocket-tts (CC BY 4.0), based on Kyutai Pocket TTS. The gpu and wasm tiers run tts-engine packs derived from this repo (re-exported graphs, int8 weight packs; no new training). No endorsement implied.",
+ "attribution": "Original model: Indus-Labs/indus-pocket-tts (CC BY 4.0), based on Kyutai Pocket TTS. The gpu tier runs a tts-engine pack derived from this repo (int8 weight pack; no new training). No endorsement implied.",
  "adapter": "engine/adapters/indus-pocket.js",
  "tiers": [
   {
@@ -42,21 +42,6 @@
    "options": {
     "lut": "rows"
    }
-  },
-  {
-   "tier": "wasm",
-   "requires": {
-    "crossOriginIsolated": true
-   },
-   "hf": [
-    "bundle.json",
-    "tokenizer.model",
-    "inaya.safetensors"
-   ],
-   "pack": "indus-pocket-wasm",
-   "runtime": [
-    "ort"
-   ]
   },
   {
    "tier": "stock",
@@ -158,78 +143,6 @@
      ]
     }
    ]
-  },
-  "indus-pocket-wasm": {
-   "id": "indus-pocket-wasm-60f433ed7380",
-   "basedOn": "sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8@c97aa3318cda8c1578cd4c38e96ac75d3c57094d",
-   "how": "Batched re-export of the four graphs (lanes, cached KV, int8 weight-only main graph) for the WASM-threads engine (models/inaya-v2).",
-   "bytes": 172888929,
-   "files": [
-    {
-     "path": "text_conditioner.onnx",
-     "bytes": 16388310,
-     "sha256": "e4e65f2e7614bdf7a081bce237359a61317f1757eef11633d2e628948c97439a",
-     "shards": [
-      {
-       "sha256": "e4e65f2e7614bdf7a081bce237359a61317f1757eef11633d2e628948c97439a",
-       "bytes": 16388310
-      }
-     ]
-    },
-    {
-     "path": "flow_main_weight_int8.onnx",
-     "bytes": 76114323,
-     "sha256": "b8f11eb284ddc9b5e17f65376ad47cb45f7d5a4a904d2e2a9957dec3dc9d2d30",
-     "shards": [
-      {
-       "sha256": "5d9a075d6a0e34074918856658e9300db672833a46cd048c4da40cf198c53a40",
-       "bytes": 25165824
-      },
-      {
-       "sha256": "fc431356927fb87924b2a5bb5921b9b7da63b7a56279769594ec14a2c6ab9bc1",
-       "bytes": 25165824
-      },
-      {
-       "sha256": "c6c134e49e5b72d68ae41e3aa9d3517789763d9741766a01a48663166db268ab",
-       "bytes": 25165824
-      },
-      {
-       "sha256": "19f816d546755224141979e2508d42f58193900b76c7e18f0245f8d86accad70",
-       "bytes": 616851
-      }
-     ]
-    },
-    {
-     "path": "flow_one_step.onnx",
-     "bytes": 39101206,
-     "sha256": "e1d51ce10576be20603766e51eb0cc2926f1cabe9f08613390702739ee72fa5d",
-     "shards": [
-      {
-       "sha256": "f0adc836a2c4b75c82bfe2960ff9d17cc1ea22ad4046decc1267a1c465e1af37",
-       "bytes": 25165824
-      },
-      {
-       "sha256": "1b26db61921bebb87a49eefa6a7100ed3c9bc4ab7b916e84937930227568a5a7",
-       "bytes": 13935382
-      }
-     ]
-    },
-    {
-     "path": "mimi_decoder.onnx",
-     "bytes": 41285090,
-     "sha256": "a9cf3980160d7a4380b205130ae7f74d96ef56f415d2af9e06162edf897f20f4",
-     "shards": [
-      {
-       "sha256": "a21ebd874bb50d64ffad08f45d9904f98c07d63d84b510e203b60c07f7018d83",
-       "bytes": 25165824
-      },
-      {
-       "sha256": "ffa9421abea835ddaa0c9effe0c6ef7d459449e929a5d58bde1eec134a5abf40",
-       "bytes": 16119266
-      }
-     ]
-    }
-   ]
   }
  },
  "lock": {
@@ -238,7 +151,7 @@
   "license": {
    "name": "CC BY 4.0",
    "url": "https://creativecommons.org/licenses/by/4.0/",
-   "attribution": "sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8 (revision c97aa33) by sanjuoo7 on Hugging Face, based on Indus-Labs/indus-pocket-tts; licence: CC BY 4.0. Original model: Indus-Labs/indus-pocket-tts (CC BY 4.0), based on Kyutai Pocket TTS. The gpu and wasm tiers run tts-engine packs derived from this repo (re-exported graphs, int8 weight packs; no new training). No endorsement implied."
+   "attribution": "sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8 (revision c97aa33) by sanjuoo7 on Hugging Face, based on Indus-Labs/indus-pocket-tts; licence: CC BY 4.0. Original model: Indus-Labs/indus-pocket-tts (CC BY 4.0), based on Kyutai Pocket TTS. The gpu tier runs a tts-engine pack derived from this repo (int8 weight pack; no new training). No endorsement implied."
   },
   "files": {
    "bundle.json": {

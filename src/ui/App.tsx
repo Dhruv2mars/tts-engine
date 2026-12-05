@@ -12,7 +12,7 @@ import { accept, gateFor, licName, splitRestrictions, useLicenceFile, type Licen
 import { L } from './labels';
 import { Readout } from './readout';
 
-type Props = { getHost: () => Promise<TtsHost>; webmcp: Promise<string | null> };
+type Props = { getHost: () => Promise<TtsHost> };
 type Status = 'idle' | 'running' | 'done' | 'error';
 type PublicModel = ReturnType<typeof publicModel>;
 type Details = { status: Status; model?: PublicModel; error?: unknown };
@@ -44,9 +44,9 @@ function useHostState(getHost: Props['getHost']) {
     const n = ++seq.current;
     // Resolves once this refresh or a newer one has published, so a caller that awaits it sees current data.
     const landed = new Promise<void>((resolve) => waiting.current.push({ n, resolve }));
-    // agentMemory off: the page shows no agentBytes, and measuring it can take 8 s, long enough for an idle release to
-    // overtake the snapshot (the Unload control would come and go late).
-    const [m, r] = await Promise.allSettled([lm, h.resources({ agentMemory: false })]);
+    // detail 'fast' (the default): the page shows no agentBytes, and measuring it can take 8 s, long enough for an idle
+    // release to overtake the snapshot (the Unload control would come and go late).
+    const [m, r] = await Promise.allSettled([lm, h.resources()]);
     if (n !== seq.current) return landed;
     if (m.status === 'fulfilled') { setModels(m.value); setModelsError(null); } else setModelsError(String(m.reason?.message ?? m.reason));
     if (r.status === 'fulfilled') setResources(r.value);
@@ -165,12 +165,10 @@ function LicenceGate({ gate, onAccept, onDecline }: { gate: Gate; onAccept: () =
   );
 }
 
-export function App({ getHost, webmcp }: Props) {
+export function App({ getHost }: Props) {
   const { host, engineError, models, modelsError, resources, download, states, downloaded, refresh } = useHostState(getHost);
   const licFile = useLicenceFile();
   const online = useOnline();
-  const [webmcpApi, setWebmcpApi] = useState<string | null | undefined>(undefined);
-  useEffect(() => { webmcp.then(setWebmcpApi); }, [webmcp]);
   const [cancelled, setCancelled] = useState<{ name: string; loaded: number; total: number } | null>(null);
 
   const [busy, setBusy] = useState<Busy | null>(null);
@@ -461,8 +459,7 @@ export function App({ getHost, webmcp }: Props) {
         <Licences models={models ?? []} extra={details.model} file={licFile} />
       </main>
       <footer className="foot muted small">
-        For AI agents: <a href="/llms.txt">/llms.txt</a> · <a href="/agents.md">/agents.md</a> · WebMCP:{' '}
-        <span data-testid="webmcp">{webmcpApi === undefined ? 'checking' : webmcpApi ? 'tools registered' : 'not in this browser (JS API and URL mode work)'}</span>
+        For AI agents: <a href="/llms.txt">/llms.txt</a> · <a href="/agents.md">/agents.md</a>
       </footer>
     </>
   );

@@ -12,12 +12,12 @@ export class PocketEngine {
   sampleRate = SR;
   voices = ['inaya'];
 
-  async init({ ort, loadBytes, sessionOptions = {}, variant, mainSessionOptions, onProgress = () => {} }) {
-    this.ort = ort; this.variant = ['fp32', 'int8w-raw'].includes(variant) ? variant : 'int8w-fold';
-    // int8w-fold: 76 MB INT8-stored weights, folded to FP32 at session creation. Without this flag ORT rewrites
-    // DQ->MatMul into MatMulNBits, which is fast natively but ~40x slower in WASM (measured).
-    if (this.variant === 'int8w-fold') mainSessionOptions = { ...sessionOptions, extra: { session: { disable_quant_qdq: '1' } } };
-    const files = ['text_conditioner.onnx', this.variant === 'fp32' ? 'flow_main_fp32_folded.onnx' : 'flow_main_weight_int8.onnx', 'flow_one_step.onnx', 'mimi_decoder.onnx'];
+  async init({ ort, loadBytes, sessionOptions = {}, onProgress = () => {} }) {
+    this.ort = ort;
+    // 76 MB INT8-stored weights, folded to FP32 at session creation. Without this flag ORT rewrites DQ->MatMul into
+    // MatMulNBits, which is fast natively but ~40x slower in WASM (measured).
+    const mainSessionOptions = { ...sessionOptions, extra: { session: { disable_quant_qdq: '1' } } };
+    const files = ['text_conditioner.onnx', 'flow_main_weight_int8.onnx', 'flow_one_step.onnx', 'mimi_decoder.onnx'];
     const t0 = performance.now();
     const [bundle, tok, voice, ...graphs] = await Promise.all([
       loadBytes('inaya/bundle.json'), loadBytes('inaya/tokenizer.model'), loadBytes('inaya/inaya.safetensors'),
@@ -33,7 +33,7 @@ export class PocketEngine {
     onProgress('creating sessions');
     const mk = (b) => ort.InferenceSession.create(b, sessionOptions);
     // Sequential: parallel creation doubles transient memory in WASM.
-    this.text = await mk(graphs[0]); this.main = await ort.InferenceSession.create(graphs[1], mainSessionOptions ?? sessionOptions);
+    this.text = await mk(graphs[0]); this.main = await ort.InferenceSession.create(graphs[1], mainSessionOptions);
     this.flow = await mk(graphs[2]); this.mimi = await mk(graphs[3]);
     this.sessionMs = performance.now() - t1;
   }

@@ -4,7 +4,7 @@
 // Without baseUrl it builds the current tree into .tmp/cli-dist and serves it with vite preview (isolation headers).
 //
 // Reference: the same calls made the way bench/agent-e2e/run.mjs makes them (Playwright driving Helium on a fresh
-// profile: window.ttsEngineTools.call for speak, URL mode for resolve_model). Then:
+// profile: window.ttsEngineTools.call on /?ui=0). Then:
 //   CLI   tools = the site's tool names; resolve (alias + unsupported) = the site's JSON; speak per model (cold, with the
 //         download) writes a valid WAV whose sha256 = the reference; warm call and stdin text give the same bytes;
 //         a cold call with the model cached; --no-gpu falls back to the CPU tier with the CPU reference's sha256;
@@ -139,13 +139,7 @@ try {
       await page.waitForFunction(() => window.ttsEngineTools, null, { timeout: 60_000 });
       await page.evaluate(() => window.ttsEngineTools.ready);
       // resolve first: speak installs and loads models, which resolve_model reports (installed, loaded)
-      if (gpu) for (const repo of ['hexgrad/Kokoro-82M', UNSUPPORTED]) {
-        const p = await b.context.newPage();
-        await p.goto(base + '/?' + new URLSearchParams({ tool: 'resolve_model', model: repo }));
-        await p.waitForFunction(() => ['done', 'error'].includes(document.documentElement.dataset.toolState ?? ''), null, { timeout: 120_000 });
-        ref.resolve[repo] = JSON.parse(await p.locator('#tool-result').textContent());
-        await p.close();
-      }
+      if (gpu) for (const repo of ['hexgrad/Kokoro-82M', UNSUPPORTED]) ref.resolve[repo] = await page.evaluate((model) => window.ttsEngineTools.call('resolve_model', { model }), repo);
       for (const m of gpu ? MODELS : [CPU_MODEL]) {
         const r = await page.evaluate(([model, text]) => window.ttsEngineTools.call('speak', { model, text, seed: 42, format: 'wav', delivery: 'inline' }), [m, TEXT]);
         if (!r?.ok) throw new Error('reference speak ' + m + ': ' + JSON.stringify(r?.error));
@@ -168,7 +162,7 @@ try {
   for (const repo of ['hexgrad/Kokoro-82M', UNSUPPORTED]) {
     const r = await cli(['resolve', repo]);
     const same = JSON.stringify(r.json) === JSON.stringify(ref.resolve[repo]);
-    check('cli resolve ' + repo + ' = site JSON (URL mode)' , same ? [] : ['cli ' + JSON.stringify(r.json).slice(0, 300) + ' vs site ' + JSON.stringify(ref.resolve[repo]).slice(0, 300)]);
+    check('cli resolve ' + repo + ' = site JSON', same ? [] : ['cli ' + JSON.stringify(r.json).slice(0, 300) + ' vs site ' + JSON.stringify(ref.resolve[repo]).slice(0, 300)]);
   }
   const rs = (await cli(['resolve', UNSUPPORTED])).json;
   console.error('  ' + UNSUPPORTED + ': ' + JSON.stringify(rs?.model?.unsupportedReason ?? rs?.error).slice(0, 160));
