@@ -2,7 +2,8 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { loadavg } from 'node:os';
-import { HERE } from './browser.mjs';
+import { HERE, stopChild } from './browser.mjs';
+import { own } from '../../../tools/lib/owned.mjs';
 
 const BIN = HERE + '.bin/tree';
 const MiB = 2 ** 20;
@@ -37,6 +38,8 @@ function classify(pid, root) {
 export async function startSampler(rootPid, { intervalMs = 100, power = true } = {}) {
   const samples = []; // { ms, procs: [{pid, kind, cpu, rss, fp, fpMax, energy}], host }
   const tree = spawn(BIN, [String(rootPid), String(intervalMs)], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const stoppers = [own(tree.pid, () => stopChild(tree))];
+  const stop = () => Promise.all(stoppers.map((s) => s()));
   lines(tree, (l) => {
     const [ms, rows, host] = JSON.parse(l);
     samples.push({ ms, host, procs: rows.map(([pid, ppid, born, cpu, rss, fp, fpInt, fpLife, energy]) => ({ pid, key: pid + ':' + born, kind: classify(pid, rootPid), cpu, rss, fp, fpInt, fpLife, energy })) });
@@ -45,10 +48,11 @@ export async function startSampler(rootPid, { intervalMs = 100, power = true } =
   let macmon = null;
   if (power) {
     macmon = spawn('macmon', ['pipe', '--interval', '200'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    stoppers.push(own(macmon.pid, () => stopChild(macmon)));
     lines(macmon, (l) => { try { const r = JSON.parse(l); pw.push({ ms: Date.parse(r.timestamp), cpu: r.cpu_power, gpu: r.gpu_power, all: r.all_power, sys: r.sys_power }); } catch {} });
   }
   for (let i = 0; i < 50 && !samples.length; i++) await new Promise((r) => setTimeout(r, 100));
-  if (!samples.length) throw new Error('no tree samples');
+  if (!samples.length) { await stop(); throw new Error('no tree samples'); }
 
   const sumBy = (procs, f) => { const by = {}; let total = 0; for (const p of procs) { const v = f(p); by[p.kind] = (by[p.kind] ?? 0) + v; if (!EXCLUDE.has(p.kind)) total += v; } return { total, by }; };
   const resetWorks = () => samples.some((s) => s.procs.some((p) => p.fpInt < p.fpLife));
@@ -84,6 +88,6 @@ export async function startSampler(rootPid, { intervalMs = 100, power = true } =
         powerW: p.length ? { all: +pm('all').toFixed(3), cpu: +pm('cpu').toFixed(3), gpu: +pm('gpu').toFixed(3), sys: +pm('sys').toFixed(3), n: p.length } : null,
         load1: +loadavg()[0].toFixed(2), perKind };
     },
-    async stop() { tree.kill(); macmon?.kill(); },
+    stop,
   };
 }

@@ -11,7 +11,8 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "agent-e2e": "bun bench/agent-e2e/run.mjs",
     "cli": "bun cli/tts-engine.mjs",
-    "cli:test": "bun cli/test.mjs"
+    "cli:test": "bun cli/test.mjs",
+    "test": "bun test tools"
   },
   "devDependencies": {
     "@echogarden/espeak-ng-emscripten": "0.3.5",

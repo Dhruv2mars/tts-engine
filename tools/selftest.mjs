@@ -8,9 +8,11 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { startServer, launch, OUT } from './lib/browser.mjs';
+import { lockProfile } from './lib/owned.mjs';
 
 const args = Object.fromEntries(process.argv.slice(2).map((a) => { const [k, ...v] = a.replace(/^--/, '').split('='); return [k, v.length ? v.join('=') : true]; }));
 const PROFILE = join(OUT, 'profile');
+lockProfile(PROFILE); // before --fresh: a second run on this profile fails fast instead of deleting it under the first
 if (args.fresh) await rm(PROFILE, { recursive: true, force: true });
 const EN = 'The quick brown fox jumps over the lazy dog, and then it takes a long nap in the warm afternoon sun.';
 const HI = 'नमस्ते, आज मौसम बहुत अच्छा है और हम पार्क में टहलने जा रहे हैं।';

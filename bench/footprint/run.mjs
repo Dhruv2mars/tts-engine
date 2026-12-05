@@ -11,6 +11,7 @@ import { launch, startServer, sleep, HERE } from './lib/browser.mjs';
 import { buildSampler, startSampler } from './lib/sampler.mjs';
 import { heapUsage, memoryInfra } from './lib/cdp.mjs';
 import { protoDriver, hostDriver, labDriver, buildScript, SEEDS } from './lib/drivers.mjs';
+import { cleanup } from '../../tools/lib/owned.mjs';
 
 const REPO = new URL('../../', import.meta.url).pathname;
 const PROTO = process.env.PROTO_APP ?? (() => { throw new Error('set PROTO_APP to the prototype app directory (the Phase 2 scratch app/)'); })();
@@ -168,7 +169,8 @@ export function table(rows) {
 if (import.meta.main) {
   buildSampler();
   const rows = [];
-  for (let i = 0; i < +(args.repeat ?? 1); i++) rows.push(await runOnce(i));
+  // server, browser and sampler are owned (tools/lib/owned.mjs): a failed start or a signal stops them too
+  try { for (let i = 0; i < +(args.repeat ?? 1); i++) rows.push(await runOnce(i)); } finally { await cleanup(); }
   console.log(table(rows));
   process.exit(0);
 }
