@@ -15,11 +15,11 @@ npx -y https://tts-engine.d2m.workers.dev/cli.tgz speak ...
 bunx --package https://tts-engine.d2m.workers.dev/cli.tgz tts-engine speak ...
 ```
 
-speak prints `{"ok": true, "path", "sha256", "bytes", "durationMs", "sampleRate", "tier", "model", "voice", "format", "timings", "bridge"}` and exits 0; a tool error prints the same `{"ok": false, "error"}` as the tools below and exits 1. Flags map to the speak arguments (`--voice`, `--seed`, `--format wav|opus|pcm`, `--language`); `-o` takes a file, a directory, or `-` for stdout. Other commands: `list`, `resolve <repo>`, `install <repo>`, `resources`, `tools` (the tool schemas), `call <tool> '<json>'`, `status`, `stop`. Options: `--browser <path>` (or TTS_ENGINE_BROWSER), `--url <site>`, `--no-gpu`, `--no-daemon`, `--idle <minutes>`, `--home <cache dir>`.
+speak prints `{"ok": true, "path", "sha256", "bytes", "durationMs", "sampleRate", "tier", "model", "voice", "format", "timings", "bridge"}` and exits 0; a tool error prints the same `{"ok": false, "error"}` as the tools below and exits 1. Flags map to the speak arguments (`--voice`, `--seed`, `--format wav|opus|pcm`, `--language`, `--accept-license` for a model whose licence restricts use, see `license_required` below); `-o` takes a file, a directory, or `-` for stdout. Other commands: `list`, `resolve <repo>`, `install <repo>`, `resources`, `tools` (the tool schemas), `call <tool> '<json>'`, `status`, `stop`. Options: `--browser <path>` (or TTS_ENGINE_BROWSER), `--url <site>`, `--no-gpu`, `--no-daemon`, `--idle <minutes>`, `--home <cache dir>`, `--timeout <seconds>`. Ctrl-C or `--timeout` cancels the call in the page as well; a cancelled download keeps what it fetched, and the next call resumes it.
 
-Models stay cached in a browser profile under `~/.cache/tts-engine` (`%LOCALAPPDATA%\tts-engine` on Windows). The browser keeps running in the background and exits after 5 idle minutes, so repeated calls skip its start (a warm call costs the generation plus about 50 ms from the CLI, 15 ms over MCP); `--no-daemon` closes it after each call.
+Models stay cached in a browser profile under `~/.cache/tts-engine` (`%LOCALAPPDATA%\tts-engine` on Windows). The browser keeps running in the background and exits after 5 idle minutes, so repeated calls skip its start (a warm call costs the generation plus about 50 ms from the CLI, 15 ms over MCP); `--no-daemon` closes it after each call. This is the way to make many calls: one warm page, instead of a new page per call as in URL mode (which peaks at about 2x memory back to back).
 
-**MCP server (stdio):** `tts-engine mcp` serves the tools below, read from the page at startup. `speak` takes `output` (file or directory) instead of `delivery`, writes the file, and returns its path, an audio content block when the file is 1 MB or less, and a `resource_link`.
+**MCP server (stdio):** `tts-engine mcp` serves the tools below, read from the page at startup. `speak` takes `output` (file or directory) instead of `delivery`, writes the file, and returns its path, an audio content block when the file is 1 MB or less, and a `resource_link`. `notifications/cancelled` cancels a call in the page (a download keeps what it fetched).
 
 ```sh
 # Claude Code
@@ -58,12 +58,18 @@ Open the site root in a Chromium browser. Every interface below runs the same ha
 
 1. **WebMCP** (when the browser has `document.modelContext`: Chrome 149+ with the WebMCP origin trial, `chrome://flags/#enable-webmcp-testing`, or the `--enable-features=WebMCP` switch): the page registers the tools below on load as `list_models`, `resolve_model`, `install_model`, `load_model`, `speak`, `get_resources`, `unload_model`, `uninstall_model`.
 2. **JavaScript** (always available): open `/?ui=0` (the page without its interface, lighter) or `/`, then `await window.ttsEngineTools.call(name, args)` returns the tool result. `await window.ttsEngineTools.ready` waits for the engine; `window.ttsEngineTools.list()` returns the tool definitions with input and output JSON Schemas; `window.ttsEngine` is the raw engine host.
-3. **URL mode** (no JavaScript access needed, fastest): open `/?tool=<name>&<arg>=<value>…`. The page runs that one tool without loading the interface, sets `document.documentElement.dataset.toolState` to `running`, then `done` or `error`, and writes the JSON result into `<script type="application/json" id="tool-result">`. Number arguments are parsed from the query string. With `delivery=download` the audio file lands in the browser's download folder.
+3. **URL mode** (no JavaScript access needed, fastest for a single call): open `/?tool=<name>&<arg>=<value>…`. The page runs that one tool without loading the interface, sets `document.documentElement.dataset.toolState` to `running`, then `done` or `error`, and writes the JSON result into `<script type="application/json" id="tool-result">`. Number and boolean (`true`/`false`) arguments are parsed from the query string. With `delivery=download` the audio file lands in the browser's download folder.
 4. **UI SDK agent bridge** (operates the visible interface semantically): `window.uiAgent` has `snapshot()`, `act({ steps })` and `query({ text, within })`, and the same three are registered over WebMCP as `snapshot`, `act`, `query` when the browser supports it. See "Operating the interface" below.
 
 Fallback order for an agent: WebMCP tools if listed, else `window.ttsEngineTools.call` if you can run page JavaScript, else URL mode.
 
-Every result has `ok`. On failure: `{"ok": false, "error": {"code", "message", "hint"?, "valid"?}}`. `valid` lists accepted values (runnable model ids, voice ids, enum values). Codes: `invalid_input`, `unknown_tool`, `unknown_model` (repo not found), `unsupported_model` (repo exists but this app cannot run it; message says why), `unknown_voice`, `no_supported_tier`, `aborted`, `host_error`.
+**Many calls:** an agent that makes more than a few calls should keep one page and call it repeatedly: the shell/MCP bridge (it holds one `/?ui=0` page in a background browser), or `window.ttsEngineTools.call` on one `/?ui=0` tab. Not URL mode: every URL-mode call is a new page that loads the model again, and back-to-back calls peak at about 2x the memory of one call, because the next page loads its copy while the previous page is still being torn down (measured in docs/footprint.md of the source).
+
+Every result has `ok`. On failure: `{"ok": false, "error": {"code", "message", "hint"?, "valid"?}}`. `valid` lists accepted values (runnable model ids, voice ids, enum values). Codes: `invalid_input`, `unknown_tool`, `unknown_model` (repo not found), `unsupported_model` (repo exists but this app cannot run it; message says why), `unknown_voice`, `no_supported_tier`, `license_required` (the licence restricts use: read it, then pass `accept_license: true`), `aborted` (cancelled), `host_error`.
+
+**Cancelling.** `window.ttsEngineTools.call(name, args, { signal })` takes an `AbortSignal`, and WebMCP tools honour the signal the browser passes to `execute`: aborting stops the generation, and the download if this call started it, and the call returns `aborted`. The MCP server (`tts-engine mcp`) does the same on `notifications/cancelled`, and the CLI on Ctrl-C or `--timeout`. A URL-mode call cannot be cancelled except by closing its page. Nothing is lost: downloaded and partly downloaded files stay in local storage, and the next `install_model`, `load_model` or `speak` of that model resumes the download.
+
+**Licences with use restrictions.** Some models (e.g. Supertonic 3, OpenRAIL-M) may only be used under the restrictions their licence lists. Their first download (`install_model`, `load_model` or `speak`) needs `accept_license: true` (CLI: `--accept-license`); without it the call fails with `license_required`, whose message summarises the restrictions and links the licence. `resolve_model` and `list_models` show such a model with `licenseAcceptance: "required"` (or `"accepted"`). The acceptance is remembered in this browser profile and shared with the page's own "Accept licence and continue" button. Accept only if you, and the person you act for, agree to the licence.
 
 ## Tools
 
@@ -283,6 +289,14 @@ Output schema:
           "aliasNote": {
             "type": "string",
             "description": "Why resolvedFrom maps to id."
+          },
+          "licenseAcceptance": {
+            "type": "string",
+            "enum": [
+              "required",
+              "accepted"
+            ],
+            "description": "Present when the licence restricts use (e.g. OpenRAIL-M): required means the first download needs accept_license: true; accepted means this browser has accepted it."
           }
         }
       }
@@ -293,7 +307,7 @@ Output schema:
       "properties": {
         "code": {
           "type": "string",
-          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error"
+          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error"
         },
         "message": {
           "type": "string",
@@ -541,6 +555,14 @@ Output schema:
         "aliasNote": {
           "type": "string",
           "description": "Why resolvedFrom maps to id."
+        },
+        "licenseAcceptance": {
+          "type": "string",
+          "enum": [
+            "required",
+            "accepted"
+          ],
+          "description": "Present when the licence restricts use (e.g. OpenRAIL-M): required means the first download needs accept_license: true; accepted means this browser has accepted it."
         }
       }
     },
@@ -550,7 +572,7 @@ Output schema:
       "properties": {
         "code": {
           "type": "string",
-          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error"
+          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error"
         },
         "message": {
           "type": "string",
@@ -579,7 +601,7 @@ Output schema:
 
 ### install_model
 
-Download a model's files for this browser's tier from Hugging Face into local storage and verify them. Idempotent and resumable. Optional: speak installs on demand; call this to pre-fetch.
+Download a model's files for this browser's tier from Hugging Face into local storage and verify them. Idempotent and resumable: a cancelled or interrupted download keeps what it fetched and the next call continues from there. Optional: speak installs on demand; call this to pre-fetch. A model whose licence restricts use (licenseAcceptance "required") needs accept_license: true the first time.
 
 Input schema:
 
@@ -591,6 +613,10 @@ Input schema:
       "type": "string",
       "minLength": 1,
       "description": "Hugging Face repo id \"owner/name\" (optionally \"owner/name@revision\") or a https://huggingface.co/owner/name URL. list_models gives featured ids, e.g. \"onnx-community/Kokoro-82M-v1.0-ONNX\"."
+    },
+    "accept_license": {
+      "type": "boolean",
+      "description": "Accept the model's licence. Needed only for licences with use-based restrictions (e.g. Supertonic 3, OpenRAIL-M; resolve_model shows licenseAcceptance \"required\"), before the first download; without it such a call fails with license_required, whose message summarises the restrictions and links the licence. Remembered in this browser."
     }
   },
   "required": [
@@ -660,7 +686,7 @@ Output schema:
       "properties": {
         "code": {
           "type": "string",
-          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error"
+          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error"
         },
         "message": {
           "type": "string",
@@ -707,6 +733,10 @@ Input schema:
       "minimum": 0,
       "maximum": 86400000,
       "description": "Free the model this many ms after its last request (worker, GPU and WASM memory); the next call reloads it from local storage without downloading and reports timings.reload true and the reload time in timings.loadMs. Default 5000. 0 keeps it loaded until unload_model. Applies to this model from this call on."
+    },
+    "accept_license": {
+      "type": "boolean",
+      "description": "Accept the model's licence. Needed only for licences with use-based restrictions (e.g. Supertonic 3, OpenRAIL-M; resolve_model shows licenseAcceptance \"required\"), before the first download; without it such a call fails with license_required, whose message summarises the restrictions and links the licence. Remembered in this browser."
     }
   },
   "required": [
@@ -871,7 +901,7 @@ Output schema:
       "properties": {
         "code": {
           "type": "string",
-          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error"
+          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error"
         },
         "message": {
           "type": "string",
@@ -950,13 +980,17 @@ Input schema:
     },
     "language": {
       "type": "string",
-      "description": "BCP 47 code of the text's language, one of the model's languages (multilingual models use it). Default: the model detects it."
+      "description": "BCP 47 code of the text's language, one of the model's languages (\"en\" matches \"en-US\"). Multilingual models use it to pick the language; Kokoro (\"en-US\", \"hi\") puts all of the text through that phonemizer voice. Default: the model detects it (Kokoro: Devanagari runs as hi, Latin runs as en-US, so Hinglish works)."
     },
     "releaseAfterMs": {
       "type": "integer",
       "minimum": 0,
       "maximum": 86400000,
       "description": "Free the model this many ms after its last request (worker, GPU and WASM memory); the next call reloads it from local storage without downloading and reports timings.reload true and the reload time in timings.loadMs. Default 5000. 0 keeps it loaded until unload_model. Applies to this model from this call on."
+    },
+    "accept_license": {
+      "type": "boolean",
+      "description": "Accept the model's licence. Needed only for licences with use-based restrictions (e.g. Supertonic 3, OpenRAIL-M; resolve_model shows licenseAcceptance \"required\"), before the first download; without it such a call fails with license_required, whose message summarises the restrictions and links the licence. Remembered in this browser."
     }
   },
   "required": [
@@ -1093,7 +1127,7 @@ Output schema:
       "properties": {
         "code": {
           "type": "string",
-          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error"
+          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error"
         },
         "message": {
           "type": "string",
@@ -1122,14 +1156,24 @@ Output schema:
 
 ### get_resources
 
-Report what the engine costs the machine now: WebGPU and thread support, GPU bytes, WASM heap bytes, JS heap, local storage per model, which models are loaded on which tier, and whether a generation is running.
+Report what the engine costs the machine now: WebGPU and thread support, GPU bytes, WASM heap bytes, JS heap, local storage per model (a partial download counts), which models are loaded on which tier, and whether a download or generation is running. Answers in milliseconds; detail "full" adds memory.agentBytes (the browser's own measurement of the page), which takes several seconds.
 
 Input schema:
 
 ```json
 {
   "type": "object",
-  "properties": {},
+  "properties": {
+    "detail": {
+      "type": "string",
+      "enum": [
+        "fast",
+        "full"
+      ],
+      "default": "fast",
+      "description": "fast (default): answers in milliseconds, memory.agentBytes is null. full: also measures memory.agentBytes with performance.measureUserAgentSpecificMemory(), which takes several seconds (up to 8)."
+    }
+  },
   "additionalProperties": false
 }
 ```
@@ -1303,7 +1347,7 @@ Output schema:
       "properties": {
         "code": {
           "type": "string",
-          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error"
+          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error"
         },
         "message": {
           "type": "string",
@@ -1512,7 +1556,7 @@ Output schema:
       "properties": {
         "code": {
           "type": "string",
-          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error"
+          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error"
         },
         "message": {
           "type": "string",
@@ -1606,7 +1650,7 @@ Output schema:
       "properties": {
         "code": {
           "type": "string",
-          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error"
+          "description": "invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error"
         },
         "message": {
           "type": "string",
@@ -1637,7 +1681,7 @@ Output schema:
 
 The page is built with UI SDK, so its controls are readable and operable by name. `snapshot()` lists them with their state and actions; `act({ steps: [{ ref, action, args }] })` runs steps in order. Buttons that start work (Look up, Install, Speak) return `"pending"` at once: read the outcome from the "Repo details" and "Speech result" entries of a later `snapshot()` (their `value.status` becomes `done` or `error`).
 
-Controls: "Repo id" (input), "Look up" (button), "Repo details" (read-only result), "Install" (button), "Download progress" (progress), "Add <model name>" (one-click install of a featured model), "Speech model", "Voice", "Audio format" (selects), "Seed" (input), "Text" (textarea), "Speak" (button), "Speech result" (read-only result: sha256, bytes, durationMs, sampleRate, tier, timings, filename), "Save audio" (button, downloads the file), "Unload <model name>", "Unload all", "Resources" (read-only). "Delete <model name>" needs a person.
+Controls: "Repo id" (input), "Look up" (button), "Repo details" (read-only result), "Install" (button), "Download progress" (progress), "Add <model name>" (one-click install of a featured model), "Speech model", "Voice", "Audio format" (selects), "Seed" (input), "Text" (textarea), "Speak" (button), "Speech result" (read-only result: sha256, bytes, durationMs, sampleRate, tier, timings, filename), "Save audio" (button, downloads the file), "Cancel" (button, shown while this page downloads or generates: stops it; what was downloaded is kept and the next Install or Speak continues), "Accept licence and continue" and "Not now" (buttons of the licence panel shown before the first download of a model whose licence restricts use: accept and start the download, or close the panel without downloading), "Unload <model name>", "Unload all", "Resources" (read-only). "Delete <model name>" needs a person.
 
 Example: add a model by repo id, install it and speak:
 
@@ -1655,8 +1699,9 @@ await uiAgent.act({ steps: [{ ref: "Text", action: "setValue", args: ["Hello the
 - First use of a model downloads it from Hugging Face (tens to hundreds of MB, see `downloadBytes`) and caches it in this origin's storage. Later calls in the same browser profile start from the cache; a fresh profile downloads again.
 - Tier: `gpu` needs WebGPU. Without a GPU the slower CPU tier (`wasm` on WASM threads, or `stock` onnxruntime-web) runs instead. `activeTier` (resolve_model, list_models) and `tier` (speak) say which. `activeTier: null` means this browser cannot run the model.
 - One generation at a time; concurrent speak calls queue.
+- `get_resources` answers in milliseconds; `detail: "full"` adds `memory.agentBytes` (the browser's own measurement of the page), which takes several seconds.
 - Memory: a model is released `5000` ms after its last request (its worker, GPU buffers and WASM heaps are freed), so an idle page costs almost nothing. The next call reloads it from local storage without downloading (about 0.15 s on `gpu`, about 1 s on `wasm`) and reports `timings.reload: true` with the time in `timings.loadMs`. `get_resources` lists such a model with `state: "released"`. Pass `releaseAfterMs` to speak or load_model to change it for that model (`0` keeps it loaded until unload_model). In URL mode a page runs one call, so speak frees the model before it reports `done` unless you pass `releaseAfterMs`; leaving a page always frees its models.
-- Multilingual models (e.g. Supertonic 3, 31 languages) take `language` (a BCP 47 code from the model's `languages`); without it the model detects the language.
+- Multilingual models take `language` (a BCP 47 code from the model's `languages`; `"en"` matches `"en-US"`); without it the model detects the language. Supertonic 3 speaks 31 languages; Kokoro 82M speaks `en-US` and `hi`, and without `language` reads Devanagari runs as Hindi and Latin runs as US English (Hinglish). A language the model does not list fails with `invalid_input` and `valid` listing its languages.
 - Some well-known repos that ship only PyTorch weights resolve to an ONNX export of the same model (e.g. `hexgrad/Kokoro-82M` → `onnx-community/Kokoro-82M-v1.0-ONNX`); the result then has `resolvedFrom` and `aliasNote`.
 - Up to 20000 characters per speak call.
 - Inline base64 is the default only under 1000000 encoded bytes; above that the default is `download`. `format: "opus"` is about 10x smaller than wav.

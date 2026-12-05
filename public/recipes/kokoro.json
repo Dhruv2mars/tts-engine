@@ -8,7 +8,7 @@
  "frontend": "eSpeak NG 1.52.0 phonemizer (GPL-3.0, own Web Worker, source at /vendor/espeak/source/), Devanagari runs as hi and Latin runs as en-us, mapped to the Kokoro vocabulary from tokenizer.json.",
  "languages": [
   "hi",
-  "en"
+  "en-US"
  ],
  "voices": [
   {
@@ -16,7 +16,7 @@
    "name": "Alpha (hi, female)",
    "languages": [
     "hi",
-    "en"
+    "en-US"
    ]
   },
   {
@@ -24,7 +24,7 @@
    "name": "Beta (hi, female)",
    "languages": [
     "hi",
-    "en"
+    "en-US"
    ]
   },
   {
@@ -32,7 +32,7 @@
    "name": "Omega (hi, male)",
    "languages": [
     "hi",
-    "en"
+    "en-US"
    ]
   },
   {
@@ -40,21 +40,21 @@
    "name": "Psi (hi, male)",
    "languages": [
     "hi",
-    "en"
+    "en-US"
    ]
   },
   {
    "id": "af_heart",
    "name": "Heart (en-US, female)",
    "languages": [
-    "en"
+    "en-US"
    ]
   },
   {
    "id": "af_bella",
    "name": "Bella (en-US, female)",
    "languages": [
-    "en"
+    "en-US"
    ]
   }
  ],

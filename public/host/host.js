@@ -18,6 +18,8 @@ import { planGeneric } from '../engine/generic/plan.js';
 /** @typedef {import('../../src/contract').SpeakResult} SpeakResult */
 /** @typedef {import('../../src/contract').Resources} Resources */
 /** @typedef {import('../../src/contract').HostEvent} HostEvent */
+/** @typedef {import('../../src/contract').InstallOptions} InstallOptions */
+/** @typedef {{ p: Promise<void>, ctrl: AbortController, holders: number }} InstallJob */
 /** @typedef {import('./store.js').TierEntry} TierEntry */
 /** @typedef {import('./store.js').Marker} Marker */
 /** @typedef {{ path: string, key: string, bytes: number, url: string, sha256?: string, gitOid?: string, source: 'hf' | 'pack', packId?: string }} Download */
@@ -67,7 +69,7 @@ class Host {
     /** @type {Set<(e: HostEvent) => void>} */ this.listeners = new Set();
     /** @type {Map<string, LoadedModel>} */ this.loaded = new Map();
     /** @type {Map<string, Promise<LoadedModel>>} */ this.loading = new Map();
-    /** @type {Map<string, Promise<void>>} */ this.installing = new Map();
+    /** @type {Map<string, InstallJob>} */ this.installing = new Map(); // one download per model, shared by its callers
     /** @type {Map<string, Set<string>>} */ this.installKeys = new Map(); // blobs an install in progress is writing
     /** @type {Map<string, Promise<Resolved>>} */ this.resolved = new Map();
     /** @type {Map<string, string>} */ this.packDown = new Map(); // pack id -> why it is unusable this session
@@ -221,6 +223,9 @@ class Host {
       return await this.fromGeneric(id, info);
     } catch (e) {
       if (marks.length) return this.fromMarkers(id, marks); // offline, or the Hub is down: installed models still work
+      // The Hub answers 401/404 for a repo or revision that does not exist (and for private repos): not a model at all.
+      const s = /** @type {any} */ (e)?.status;
+      if (s === 401 || s === 403 || s === 404) throw Object.assign(new Error(errMsg(e)), { code: 'unknown_model', status: s });
       return this.unsupported(id, repo, rev ?? 'main', errMsg(e));
     }
   }
@@ -308,9 +313,7 @@ class Host {
     if (!installed) { // what install() would fetch: files not already stored (shared with another tier or model) + code
       const have = await (await this.storeP).list();
       for (const d of new Map(p.downloads.map((x) => [x.key, x])).values()) if (have.get(d.key) !== d.bytes) need += d.bytes - (have.get(d.key + '.part') ?? 0);
-      const cached = typeof caches !== 'undefined' ? await caches.open(RUNTIME_CACHE) : null;
-      const ix = await this.index().catch(() => null);
-      if (ix) for (const u of p.runtime) if (!(cached && (await cached.match(u)))) need += ix.sizes?.[new URL(u).pathname.slice(APP.pathname.length)] ?? 0;
+      for (const x of await this.runtimeSizes(p.runtime)) if (!x.cached) need += x.bytes;
     }
     const note = this.notes.get(r.info.id);
     return /** @type {ModelInfo} */ ({ ...info, installed, downloadBytes: need, ...(note ? { tierNote: note } : {}) });
@@ -339,32 +342,49 @@ class Host {
 
   // ---------------------------------------------------------------- install
 
-  /** @param {string} ref @param {(p: InstallProgress) => void} [onProgress] */
-  async install(ref, onProgress) {
+  /** One download per model, shared by every caller. A caller's signal withdraws only its own wait; the download stops
+   *  when no caller is left waiting (callers without a signal always wait). Stored and partial files stay for a resume.
+   *  @param {string} ref @param {InstallOptions | ((p: InstallProgress) => void)} [o] */
+  async install(ref, o) {
+    const { signal, onProgress } = typeof o === 'function' ? { signal: undefined, onProgress: o } : (o ?? {});
+    if (signal?.aborted) throw abortError();
     await this.index().catch(() => null);
     const modelId = this.canon(ref);
-    let p = this.installing.get(modelId);
-    if (!p) {
-      p = this.doInstall(modelId, onProgress).finally(() => { this.installing.delete(modelId); this.installKeys.delete(modelId); });
-      this.installing.set(modelId, p);
-    } else if (onProgress) {
-      const off = this.on((e) => { if (e.type === 'install-progress' && e.progress.modelId === modelId) onProgress(e.progress); });
-      p.finally(off).catch(() => {});
+    let job = this.installing.get(modelId);
+    if (job?.ctrl.signal.aborted) { await job.p.catch(() => {}); job = this.installing.get(modelId); } // being cancelled: start anew
+    if (!job || job.ctrl.signal.aborted) {
+      const ctrl = new AbortController();
+      /** @type {InstallJob} */ const j = { ctrl, holders: 0, p: Promise.resolve() };
+      j.p = this.doInstall(modelId, ctrl.signal).finally(() => { if (this.installing.get(modelId) === j) { this.installing.delete(modelId); this.installKeys.delete(modelId); } });
+      this.installing.set(modelId, j);
+      job = j;
     }
-    return p;
+    const j = job;
+    j.holders++;
+    const off = onProgress ? this.on((e) => { if (e.type === 'install-progress' && e.progress.modelId === modelId) onProgress(e.progress); }) : null;
+    let left = false;
+    const leave = () => { if (left) return; left = true; if (--j.holders <= 0) j.ctrl.abort(); };
+    signal?.addEventListener('abort', leave, { once: true });
+    try { await abortable(j.p, signal); }
+    finally { off?.(); if (signal) { signal.removeEventListener('abort', leave); leave(); } }
   }
 
-  /** @param {string} modelId @param {(p: InstallProgress) => void} [onProgress] */
-  async doInstall(modelId, onProgress) {
+  /** @param {string} modelId @param {AbortSignal} signal */
+  async doInstall(modelId, signal) {
     const r = await this.lookup(modelId);
     if (r.info.support === 'unsupported') throw new Error(modelId + ': ' + r.info.unsupportedReason);
     for (;;) {
+      if (signal.aborted) throw abortError();
       const p = await this.active(r);
       if (!p) throw new Error(modelId + ': no tier of this model runs in this browser');
-      if (await this.isInstalled(modelId, p)) { await this.cacheRuntime(p.runtime); await this.cacheShell(); return; }
-      try { await this.installPlan(modelId, r, p, onProgress); return; }
+      if (await this.isInstalled(modelId, p)) { await this.cacheRuntime(p.runtime, signal); await this.cacheShell(); return; }
+      try { await this.installPlan(modelId, r, p, signal); return; }
       catch (e) {
         const err = /** @type {any} */ (e);
+        if (signal.aborted || err?.name === 'AbortError') {
+          this.state(modelId, 'error', 'cancelled; downloaded and partial files are kept, and the next install resumes');
+          throw abortError();
+        }
         if (err.packId && !this.packDown.has(err.packId)) {
           this.packDown.set(err.packId, err.message);
           const next = await this.active(r);
@@ -379,13 +399,19 @@ class Host {
     }
   }
 
-  /** @param {string} modelId @param {Resolved} r @param {Plan} p @param {(p: InstallProgress) => void} [onProgress] */
-  async installPlan(modelId, r, p, onProgress) {
+  /** @param {string} modelId @param {Resolved} r @param {Plan} p @param {AbortSignal} signal */
+  async installPlan(modelId, r, p, signal) {
     const store = await this.storeP;
     this.state(modelId, 'installing', p.tier);
     this.installKeys.set(modelId, new Set(p.downloads.map((d) => d.key)));
-    const totalBytes = p.bytes;
+    const byKey = new Map(p.downloads.map((d) => [d.key, d]));
+    const files = [...byKey.values()];
+    // The total is what describe() reports as downloadBytes for an empty store: the model files plus the runtime code the
+    // tier runs (ONNX Runtime, eSpeak NG, engine modules), which install() caches for offline use as well.
+    const runtime = await this.runtimeSizes(p.runtime);
+    const totalBytes = files.reduce((a, d) => a + d.bytes, 0) + runtime.reduce((a, x) => a + x.bytes, 0);
     /** @type {Map<string, number>} */ const got = new Map();
+    for (const x of runtime) got.set('runtime:' + x.url, x.cached ? x.bytes : 0);
     let lastAt = 0;
     /** @param {'download' | 'verify' | 'done'} phase @param {boolean} [force] */
     const progress = (phase, force = false) => {
@@ -394,22 +420,26 @@ class Host {
       lastAt = now;
       let loadedBytes = 0; for (const v of got.values()) loadedBytes += v;
       /** @type {InstallProgress} */ const pr = { modelId, phase, loadedBytes: Math.min(loadedBytes, totalBytes), totalBytes };
-      onProgress?.(pr);
       this.emit({ type: 'install-progress', progress: pr });
     };
-    const byKey = new Map(p.downloads.map((d) => [d.key, d]));
-    const files = [...byKey.values()];
-    for (const d of files) got.set(d.key, Math.max(0, await store.size(d.key)) === d.bytes ? d.bytes : 0);
+    for (const d of files) got.set(d.key, Math.max(0, await store.size(d.key)) === d.bytes ? d.bytes : Math.min(d.bytes, d.sha256 ? await store.partSize(d.key) : 0));
     progress('download', true);
+    if (signal.aborted) throw abortError();
     const w = new Worker(new URL('./install-worker.js', import.meta.url), { type: 'module', name: 'tts-install' });
     /** @type {{ fetched: number, resumed: number }} */ const stats = { fetched: 0, resumed: 0 };
+    /** @type {() => void} */ let onAbort = () => {};
     try {
       await new Promise((resolve, reject) => {
+        // Cancel: the worker aborts its fetches and closes its files (partial files stay on disk for a resume), then
+        // reports; if it does not within 3 s, it is terminated anyway (what it wrote is still on disk).
+        onAbort = () => { w.postMessage({ op: 'abort' }); setTimeout(() => reject(abortError()), 3000); };
+        signal.addEventListener('abort', onAbort, { once: true });
         w.onmessage = ({ data }) => {
           if (data.type === 'progress') { got.set(data.key, data.loaded); progress('download'); }
           else if (data.type === 'file') { got.set(data.key, byKey.get(data.key)?.bytes ?? 0); stats.fetched += data.fetched; if (data.fetched && data.resumedFrom) stats.resumed += data.resumedFrom; progress('verify'); }
           else if (data.type === 'done') resolve(undefined);
           else if (data.type === 'error') {
+            if (signal.aborted || data.name === 'AbortError') { reject(abortError()); return; }
             const d = byKey.get(data.key);
             reject(Object.assign(new Error((d ? (d.source === 'pack' ? 'pack file ' : 'Hugging Face file ') + d.path + ': ' : '') + data.message),
               d?.source === 'pack' && (data.network || data.status) ? { packId: d.packId } : {}));
@@ -419,8 +449,8 @@ class Host {
         w.postMessage({ op: 'install', storage: store.kind, concurrency: this.o.downloadConcurrency ?? 3,
           files: files.map((d) => ({ key: d.key, bytes: d.bytes, url: d.url, sha256: d.sha256, gitOid: d.gitOid })) });
       });
-    } finally { w.terminate(); }
-    const rb = await this.cacheRuntime(p.runtime);
+    } finally { signal.removeEventListener('abort', onAbort); w.terminate(); }
+    const rb = await this.cacheRuntime(p.runtime, signal, (url, bytes) => { got.set('runtime:' + url, bytes); progress('download'); });
     await this.cacheShell();
     const info = { ...r.info, __plan: p };
     await store.mark({ model: modelId, tier: p.tier, revision: r.info.source.revision, bytes: p.bytes, keys: files.map((d) => d.key), info, entry: p.entry, at: Date.now() });
@@ -430,21 +460,35 @@ class Host {
     this.state(modelId, 'installed', p.tier);
   }
 
-  /** Puts a tier's code and runtime files in Cache Storage for offline use. @param {string[]} urls @returns {Promise<number>} bytes fetched */
-  async cacheRuntime(urls) {
+  /** Runtime files of a tier with their sizes (recipe index) and whether Cache Storage already holds a current copy.
+   *  @param {string[]} urls @returns {Promise<{ url: string, bytes: number, cached: boolean }[]>} */
+  async runtimeSizes(urls) {
+    const c = typeof caches !== 'undefined' ? await caches.open(RUNTIME_CACHE) : null;
+    const sizes = (await this.index().catch(() => null))?.sizes ?? {};
+    const out = [];
+    for (const url of urls) {
+      const want = sizes[new URL(url).pathname.slice(APP.pathname.length)];
+      out.push({ url, bytes: want ?? 0, cached: !!c && runtimeCurrent(await c.match(url), want) });
+    }
+    return out;
+  }
+
+  /** Puts a tier's code and runtime files in Cache Storage for offline use.
+   *  @param {string[]} urls @param {AbortSignal} [signal] @param {(url: string, bytes: number) => void} [onFile] @returns {Promise<number>} bytes fetched */
+  async cacheRuntime(urls, signal, onFile) {
     if (typeof caches === 'undefined') return 0;
     const c = await caches.open(RUNTIME_CACHE);
     const sizes = (await this.index().catch(() => null))?.sizes ?? {};
     let bytes = 0;
     for (const url of urls) {
-      // a cached copy is kept unless the recipe index says the file now has another size (new code after a deploy)
-      // (compared by the stored Content-Length: reading the body would pull e.g. the 15 MB ONNX Runtime wasm into memory)
-      const hit = await c.match(url), want = sizes[new URL(url).pathname.slice(APP.pathname.length)], have = hit?.headers.get('content-length');
-      if (hit && (want === undefined || have == null || Number(have) === want)) continue;
-      const r = await fetch(url, { cache: 'no-store' });
+      if (signal?.aborted) throw abortError();
+      const want = sizes[new URL(url).pathname.slice(APP.pathname.length)];
+      if (runtimeCurrent(await c.match(url), want)) continue;
+      const r = await fetch(url, { cache: 'no-store', signal });
       if (!r.ok) throw new Error('runtime file ' + url + ': HTTP ' + r.status);
       const b = await r.blob(); bytes += b.size;
       await c.put(url, new Response(b, { headers: r.headers }));
+      onFile?.(url, b.size);
     }
     return bytes;
   }
@@ -468,7 +512,7 @@ class Host {
   async uninstall(modelId) {
     await this.index().catch(() => null);
     const id = this.canon(modelId);
-    await this.installing.get(id)?.catch(() => {});
+    await this.installing.get(id)?.p.catch(() => {});
     await this.unload(id);
     const store = await this.storeP;
     for (const t of ['gpu', 'wasm', 'stock']) await store.unmark(id, t);
@@ -513,6 +557,14 @@ class Host {
     this.setPolicy(id, o.releaseAfterMs);
     const have = this.loaded.get(id);
     if (have) { have.touch(); return; }
+    if (o.signal?.aborted) throw abortError();
+    if (!this.loading.has(id)) {
+      // Download first, as this caller (its signal can cancel the download); the load itself is shared below.
+      const r = await this.lookup(id);
+      const plan = r.info.support === 'unsupported' ? null : await this.active(r);
+      if (plan && !(await this.isInstalled(id, plan))) await this.install(id, { signal: o.signal });
+      if (this.loaded.has(id)) { this.loaded.get(id)?.touch(); return; }
+    }
     let p = this.loading.get(id);
     if (!p) {
       p = this.doLoad(id).finally(() => this.loading.delete(id));
@@ -605,8 +657,11 @@ class Host {
     const r = await this.lookup(req.model);
     const id = r.info.id;
     if (r.info.support === 'unsupported') throw new Error(id + ': ' + r.info.unsupportedReason);
-    if (req.language !== undefined && (typeof req.language !== 'string' || (r.info.languages.length && !r.info.languages.includes(req.language)))) {
-      throw new Error(id + ': unknown language "' + req.language + '"; languages: ' + r.info.languages.join(', '));
+    let language = req.language;
+    if (language !== undefined) {
+      const m = typeof language === 'string' ? (r.info.languages.length ? matchLanguage(language, r.info.languages) : language) : undefined;
+      if (!m) throw Object.assign(new Error(id + ': unknown language "' + language + '"; languages: ' + r.info.languages.join(', ')), { code: 'invalid_input', valid: r.info.languages });
+      language = m;
     }
     this.setPolicy(id, req.releaseAfterMs);
     const voice = req.voice ?? r.info.voices[0]?.id;
@@ -619,7 +674,7 @@ class Host {
     let loadMs = 0, reload = false;
     if (!this.loaded.has(id)) {
       const tl = performance.now();
-      await abortable(this.load(id), signal);
+      await abortable(this.load(id, { signal }), signal);
       loadMs = performance.now() - tl;
       reload = !!this.loaded.get(id)?.reload;
     }
@@ -629,7 +684,7 @@ class Host {
     this.state(id, 'speaking');
     /** @type {any} */ let out;
     try {
-      out = await lm.call({ op: 'speak', text: req.text, voice, seed, format, ...(req.language ? { language: req.language } : {}) }, signal);
+      out = await lm.call({ op: 'speak', text: req.text, voice, seed, format, ...(language ? { language } : {}) }, signal);
     } catch (e) {
       lm.busy = false;
       if (/** @type {any} */ (e)?.name === 'AbortError' || lm.dead) {
@@ -650,7 +705,8 @@ class Host {
 
   // ---------------------------------------------------------------- resources
 
-  /** @param {{ agentMemory?: boolean }} [o] agentMemory: false skips measureUserAgentSpecificMemory (seconds); agentBytes is then null */
+  /** @param {import('../../src/contract').ResourcesOptions} [o] detail 'fast' (default) answers in milliseconds with
+   *  agentBytes null; 'full' also waits for measureUserAgentSpecificMemory (seconds) */
   async resources(o = {}) {
     const p = await this.probe();
     const loaded = [];
@@ -671,7 +727,8 @@ class Host {
     let agentBytes = null;
     const timeout = this.o.agentMemoryTimeoutMs ?? 8000;
     const measure = /** @type {any} */ (performance).measureUserAgentSpecificMemory;
-    if (o.agentMemory !== false && timeout > 0 && measure && globalThis.crossOriginIsolated) {
+    const full = o.detail === 'full' || o.agentMemory === true;
+    if (full && timeout > 0 && measure && globalThis.crossOriginIsolated) {
       agentBytes = await Promise.race([measure.call(performance).then((/** @type {any} */ r) => r.bytes, () => null),
         new Promise((r) => setTimeout(() => r(null), timeout))]);
     }
@@ -695,6 +752,22 @@ class Host {
     for (const [id, ks] of Object.entries(keys)) { let n = 0; for (const k of ks) n += have.get(k) ?? have.get(k + '.part') ?? 0; out[id] = n; }
     return out;
   }
+}
+
+/** A cached runtime file is kept unless the recipe index says the file now has another size (new code after a deploy).
+ *  Compared by the stored Content-Length: reading the body would pull e.g. the 15 MB ONNX Runtime wasm into memory.
+ *  @param {Response | undefined} hit @param {number | undefined} want */
+function runtimeCurrent(hit, want) {
+  const have = hit?.headers.get('content-length');
+  return !!hit && (want === undefined || have == null || Number(have) === want);
+}
+
+/** "en" -> "en-US" when the model lists "en-US": the model's language for a requested BCP 47 tag (case-insensitive; a tag
+ *  matches when equal, or when one is a prefix of the other at a subtag boundary), or undefined.
+ *  @param {string} want @param {string[]} langs */
+export function matchLanguage(want, langs) {
+  const w = want.toLowerCase();
+  return langs.find((l) => l.toLowerCase() === w) ?? langs.find((l) => { const x = l.toLowerCase(); return x.startsWith(w + '-') || w.startsWith(x + '-'); });
 }
 
 /** @template T @param {Promise<T>} p @param {AbortSignal | undefined} signal @returns {Promise<T>} */

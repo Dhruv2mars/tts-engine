@@ -11,7 +11,8 @@ export function argsFromParams(name: string, params: URLSearchParams): Json {
   for (const [k, v] of params) {
     if (RESERVED.has(k)) continue;
     const t = ([] as string[]).concat(props[k]?.type ?? 'string')[0];
-    args[k] = (t === 'integer' || t === 'number') && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v;
+    if (t === 'boolean' && /^(true|1|yes|false|0|no)$/i.test(v.trim())) args[k] = /^(true|1|yes)$/i.test(v.trim());
+    else args[k] = (t === 'integer' || t === 'number') && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v;
   }
   return args;
 }
@@ -37,7 +38,9 @@ export async function runUrlMode(getHost: () => Promise<TtsHost>, params: URLSea
   const root = document.documentElement;
   root.dataset.tool = name;
   root.dataset.toolState = 'running';
+  const t0 = performance.now();
   const res = await callTool(getHost, name, args);
+  root.dataset.toolMs = String(Math.round(performance.now() - t0)); // the call itself, without the page load
   if (freeAfter) await getHost().then((h) => h.unload()).catch(() => {});
   writeResult(res);
   root.dataset.toolState = res.ok ? 'done' : 'error';

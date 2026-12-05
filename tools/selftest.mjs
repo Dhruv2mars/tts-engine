@@ -26,7 +26,7 @@ const CASES = [
   { key: 'supertonic-tjs', model: 'onnx-community/Supertonic-TTS-ONNX', kind: 'generic', tier: 'stock', text: EN, voice: 'F1' },
   { key: 'no-onnx', model: 'suno/bark-small', kind: 'unsupported' },
   { key: 'alias', model: 'hexgrad/Kokoro-82M', kind: 'recipe', aliasOf: 'onnx-community/Kokoro-82M-v1.0-ONNX' }, // PyTorch original -> Kokoro recipe
-  { key: 'not-found', model: 'example/does-not-exist', kind: 'unsupported' },
+  { key: 'not-found', model: 'example/does-not-exist', kind: 'missing' }, // resolve() rejects with code unknown_model
 ];
 const only = args.only ? String(args.only).split(',') : null;
 const port = Number(args.port ?? 8792);
@@ -75,6 +75,12 @@ async function runPass({ webgpu }) {
       try {
         await page.goto(url);
         await page.evaluate(() => window.__ready);
+        if (c.kind === 'missing') {
+          const e = await page.evaluate((m) => ttsEngine.resolve(m).then((i) => ({ resolved: i.support }), (e) => ({ code: e.code, message: e.message })), c.model);
+          row.support = 'error ' + (e.code ?? e.resolved); row.tier = '-'; row.ok = e.code === 'unknown_model' && !!e.message; row.note = e.message ?? 'resolved as ' + e.resolved;
+          console.log((webgpu ? '' : '[no webgpu] ') + JSON.stringify(row));
+          continue;
+        }
         const info = await page.evaluate((m) => ttsEngine.resolve(m), c.model);
         row.support = info.support; row.tier = info.activeTier ?? '-';
         if (info.support !== c.kind) throw new Error('support ' + info.support + ' (expected ' + c.kind + '): ' + (info.unsupportedReason ?? ''));
@@ -180,7 +186,7 @@ async function resumeCheck(page, srv) {
     await page.goto(srv.base + '/host/selftest.html?idle=0&nosw');
     await page.evaluate(() => window.__ready);
     await page.evaluate((m) => ttsEngine.uninstall(m), m);
-    await page.evaluate((m) => new Promise((res) => { ttsEngine.install(m, (p) => { if (p.loadedBytes > 12e6) res(); }).catch(() => {}); }), m);
+    await page.evaluate((m) => new Promise((res) => { ttsEngine.install(m, (p) => { if (p.totalBytes - p.loadedBytes < 26e6) res(); }) /* ~12 MB of model in; cached runtime counts as loaded */.catch(() => {}); }), m);
     await page.goto('about:blank'); // kill the page mid-download: the install worker dies with it
     await page.goto(srv.base + '/host/selftest.html?idle=0&nosw');
     await page.evaluate(() => window.__ready);

@@ -4,7 +4,7 @@
 // site over the DevTools protocol, so the model still runs in a browser on this machine (WebGPU, else WASM), and it
 // writes the audio to a file. One file, no dependencies; runs on Bun or Node 22+.
 //
-//   tts-engine speak --model <hf repo> --text "..." [--voice v] [--seed n] [--format wav|opus|pcm] [-o out.wav]
+//   tts-engine speak --model <hf repo> --text "..." [--voice v] [--seed n] [--format wav|opus|pcm] [--accept-license] [-o out.wav]
 //   echo "text" | tts-engine speak --model <hf repo> -o out.wav
 //   tts-engine list | resolve <repo> | install <repo> | resources | tools | call <tool> ['<json args>']
 //   tts-engine mcp       stdio MCP server exposing the site's tools (from window.ttsEngineTools.list())
@@ -14,6 +14,8 @@
 // Options: --url <site>  --browser <path>  --home <cache dir>  --no-gpu  --no-daemon  --idle <minutes>  --timeout <s>
 // Env: TTS_ENGINE_URL, TTS_ENGINE_BROWSER, TTS_ENGINE_HOME, TTS_ENGINE_GPU=0, TTS_ENGINE_DAEMON=0,
 //      TTS_ENGINE_IDLE_MINUTES, TTS_ENGINE_BROWSER_ARGS (extra browser switches), TTS_ENGINE_MCP_INLINE_BYTES.
+// Tool flags: any tool argument as --<name> (--accept-license for accept_license). Ctrl-C, --timeout and MCP
+// notifications/cancelled cancel the call in the page too (a download stops; what it fetched is kept for a resume).
 //
 // The browser profile (OPFS model cache) lives in <home>/profile (<home>/profile-nogpu with --no-gpu); <home> defaults
 // to $XDG_CACHE_HOME/tts-engine or ~/.cache/tts-engine (%LOCALAPPDATA%\tts-engine on Windows). Unless --no-daemon,
@@ -58,7 +60,7 @@ export function parseArgs(argv) {
     let v = eq > 0 ? a.slice(eq + 1) : undefined;
     if (v === undefined && k.startsWith('no-')) { opt[camel(k.slice(3))] = false; continue; }
     k = camel(k);
-    if (v === undefined) v = ['help', 'version', 'quiet', 'gpu', 'daemon'].includes(k) || i + 1 >= argv.length || /^--[a-z]/i.test(argv[i + 1]) ? true : argv[++i];
+    if (v === undefined) v = ['help', 'version', 'quiet', 'gpu', 'daemon', 'acceptLicense'].includes(k) || i + 1 >= argv.length || /^--[a-z]/i.test(argv[i + 1]) ? true : argv[++i];
     opt[k] = v;
   }
   return { pos, opt };
@@ -306,7 +308,7 @@ class Site {
     await cdp.send('Runtime.enable', {}, sessionId).catch(() => {});
     return site;
   }
-  constructor(cdp, sessionId, target, created) { this.cdp = cdp; this.sessionId = sessionId; this.target = target; this.created = created; }
+  constructor(cdp, sessionId, target, created) { this.cdp = cdp; this.sessionId = sessionId; this.target = target; this.created = created; /** @type {Set<string>} */ this.calls = new Set(); }
 
   async eval(expression, timeoutMs = 60_000) {
     const r = await this.cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, this.sessionId, timeoutMs);
@@ -345,16 +347,30 @@ class Site {
 
   tools() { return this.retry(() => this.eval('window.ttsEngineTools.list()')); }
 
-  call(name, args, timeoutMs) {
-    return this.retry(() => this.eval('window.ttsEngineTools.call(' + JSON.stringify(name) + ', ' + JSON.stringify(args ?? {}) + ')', timeoutMs));
+  /** One tool call in the page, under an AbortController kept as window.__ttsAbort[id] so that abort(id) cancels it there
+   *  (Ctrl-C, --timeout, MCP notifications/cancelled): the page stops the generation and the download it started. after
+   *  is JavaScript run on the result r before it is returned. */
+  call(name, args, timeoutMs, id = randomUUID(), after = '') {
+    const I = JSON.stringify(id);
+    this.calls.add(id);
+    const expr = '(async () => { const c = new AbortController(); (window.__ttsAbort ||= new Map()).set(' + I + ', c);'
+      + ' try { const r = await window.ttsEngineTools.call(' + JSON.stringify(name) + ', ' + JSON.stringify(args ?? {}) + ', { signal: c.signal });' + after + ' return r; }'
+      + ' finally { window.__ttsAbort.delete(' + I + '); } })()';
+    return this.retry(() => this.eval(expr, timeoutMs)).catch(async (e) => {
+      if (e?.code === 'timeout') { await this.abort(id); e.message += ' The call was cancelled in the page; what it downloaded is kept and the next call resumes.'; }
+      throw e;
+    }).finally(() => this.calls.delete(id));
   }
 
+  /** Cancels a call started by call() (no-op when it has finished). */
+  abort(id) { return this.eval('void window.__ttsAbort?.get(' + JSON.stringify(id) + ')?.abort()', 5000).catch(() => {}); }
+  abortAll() { return Promise.all([...this.calls].map((id) => this.abort(id))); }
+
   /** speak, with the audio bytes pulled out of the page in chunks: { res, bytes }. */
-  async speak(args, timeoutMs) {
+  async speak(args, timeoutMs, callId) {
     const id = randomUUID();
-    const res = await this.retry(() => this.eval('(async () => { const r = await window.ttsEngineTools.call("speak", ' + JSON.stringify({ ...args, delivery: 'inline' }) + ');'
-      + ' if (r && r.ok && typeof r.base64 === "string") { (window.__ttsBridge ||= new Map()).set(' + JSON.stringify(id) + ', r.base64); r.base64Length = r.base64.length; delete r.base64; }'
-      + ' return r; })()', timeoutMs));
+    const res = await this.call('speak', { ...args, delivery: 'inline' }, timeoutMs, callId,
+      ' if (r && r.ok && typeof r.base64 === "string") { (window.__ttsBridge ||= new Map()).set(' + JSON.stringify(id) + ', r.base64); r.base64Length = r.base64.length; delete r.base64; }');
     if (!res?.ok) return { res };
     const t0 = now();
     let b64 = '';
@@ -391,12 +407,24 @@ async function withSite(cfg, fn) {
   const t1 = now();
   const cdp = await CDP.connect(b.ws);
   const lease = b.mode === 'daemon' ? setInterval(() => touch(cfg), 15_000) : null;
+  // Ctrl-C: cancel the call in the page (else a download would go on in the background browser); the call then returns
+  // { ok: false, error: { code: "aborted" } } as usual. A second Ctrl-C, or 5 s without an answer, exits at once.
+  let site = null, interrupted = false;
+  const onInt = () => {
+    if (interrupted || !site) process.exit(130);
+    interrupted = true;
+    say('tts-engine: cancelling (Ctrl-C again to quit now)');
+    site.abortAll();
+    setTimeout(() => process.exit(130), 5000).unref();
+  };
+  process.on('SIGINT', onInt);
   try {
-    const site = await Site.open(cdp, cfg.url);
+    site = await Site.open(cdp, cfg.url);
     await site.ready();
     const info = { mode: b.mode, browser: b.browser, gpu: cfg.gpu, warm: !b.started && !site.created, browserMs: Math.round(t1 - t0), pageMs: Math.round(now() - t1) };
     return await fn(site, info);
   } finally {
+    process.off('SIGINT', onInt);
     if (lease) clearInterval(lease);
     if (b.mode === 'daemon') touch(cfg);
     cdp.close();
@@ -408,8 +436,10 @@ async function withSite(cfg, fn) {
 function coerce(opt, tool) {
   const props = tool?.inputSchema?.properties ?? {};
   const args = {};
-  for (const [k, v] of Object.entries(opt)) {
-    if (CLI_OPTS.has(k) || v === undefined) continue;
+  for (const [key, v] of Object.entries(opt)) {
+    if (CLI_OPTS.has(key) || v === undefined) continue;
+    // --accept-license -> acceptLicense -> the schema's accept_license; camelCase names (releaseAfterMs) stay
+    const k = key in props ? key : key.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase()) in props ? key.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase()) : key;
     const type = [].concat(props[k]?.type ?? 'string')[0];
     if ((type === 'integer' || type === 'number') && String(v).trim() !== '' && Number.isFinite(Number(v))) args[k] = Number(v);
     else if (type === 'boolean') args[k] = v === true || v === 'true';
@@ -425,12 +455,12 @@ function outPath(out, filename, dir) {
   return p;
 }
 
-async function speakToFile(site, cfg, info, args, out, dir) {
+async function speakToFile(site, cfg, info, args, out, dir, callId) {
   const t0 = now();
   const a = { ...args };
   delete a.delivery;
   if (a.releaseAfterMs === undefined && info.mode === 'daemon') a.releaseAfterMs = WARM_RELEASE_MS;
-  const { res, bytes, transferMs } = await site.withProgress(cfg.quiet, () => site.speak(a, cfg.timeoutMs));
+  const { res, bytes, transferMs } = await site.withProgress(cfg.quiet, () => site.speak(a, cfg.timeoutMs, callId));
   if (!res?.ok) return { res };
   const sha = createHash('sha256').update(bytes).digest('hex');
   if (sha !== res.sha256 || bytes.length !== res.bytes) throw new BridgeError('transfer_error', 'The audio read from the page does not match its sha256 (' + sha + ' vs ' + res.sha256 + ').', 'Retry the call.');
@@ -453,18 +483,20 @@ async function speakToFile(site, cfg, info, args, out, dir) {
 const HELP = 'tts-engine ' + VERSION + ': text-to-speech in a local headless browser (model runs on this machine).\n\n'
   + 'Usage:\n'
   + '  tts-engine speak --model <hf repo> --text "..." [--voice v] [--seed n] [--format wav|opus|pcm] [--language l] [-o out.wav|dir/|-]\n'
+  + '                  [--accept-license]   (models whose licence restricts use, e.g. Supertonic 3: needed for the first download)\n'
   + '  echo "text" | tts-engine speak --model <hf repo> -o out.wav\n'
   + '  tts-engine list                 featured and installed models\n'
   + '  tts-engine resolve <repo>       can this Hugging Face repo run here? (metadata only)\n'
-  + '  tts-engine install <repo>       download a model into the browser cache\n'
-  + '  tts-engine resources            memory, storage, loaded models\n'
+  + '  tts-engine install <repo>       download a model into the browser cache [--accept-license]\n'
+  + '  tts-engine resources            memory, storage, loaded models [--detail full: also the page\'s own memory, slow]\n'
   + '  tts-engine tools                tool definitions with JSON Schemas\n'
   + '  tts-engine call <tool> [json]   any tool by name\n'
   + '  tts-engine mcp                  stdio MCP server with the same tools\n'
   + '  tts-engine status | stop        background browser state / stop it now\n\n'
   + 'Options: --url <site> (default ' + DEFAULT_URL + ')  --browser <path>  --home <dir>  --no-gpu  --no-daemon\n'
   + '         --idle <minutes, default 5>  --timeout <seconds, default 1800>  --quiet\n'
-  + 'Prints JSON on stdout (speak: path, bytes, sha256, durationMs, tier, timings); exit 0 when ok, 1 when the tool failed, 2 on a bridge error.\n';
+  + 'Prints JSON on stdout (speak: path, bytes, sha256, durationMs, tier, timings); exit 0 when ok, 1 when the tool failed, 2 on a bridge error.\n'
+  + 'Ctrl-C or --timeout cancels the call in the page too; a download keeps what it fetched and the next call resumes it.\n';
 
 async function readStdin() {
   const chunks = [];
@@ -582,12 +614,20 @@ async function mcp(cfg) {
     return tool;
   });
 
-  async function callTool(name, args) {
+  const calls = new Map(); // JSON-RPC id -> in-page call id, for notifications/cancelled
+  const cancelled = new Set();
+  async function callTool(name, args, rpcId) {
     const s = await open();
     if (cfg.daemon) touch(cfg);
+    const callId = randomUUID();
+    calls.set(rpcId, { site: s.site, callId });
+    try { return await runTool(s, name, args, callId); } finally { calls.delete(rpcId); }
+  }
+
+  async function runTool(s, name, args, callId) {
     if (name === 'speak') {
       const { output, ...rest } = args ?? {};
-      const { res, bytes } = await speakToFile(s.site, { ...cfg, quiet: true }, s.info, rest, output, audioDir);
+      const { res, bytes } = await speakToFile(s.site, { ...cfg, quiet: true }, s.info, rest, output, audioDir, callId);
       const content = [{ type: 'text', text: JSON.stringify(res) }];
       if (res.ok) {
         const mime = String(res.mimeType ?? '').split(';')[0] || 'application/octet-stream';
@@ -597,7 +637,7 @@ async function mcp(cfg) {
       s.info = { ...s.info, warm: true, browserMs: 0, pageMs: 0 };
       return { content, structuredContent: res, isError: !res.ok };
     }
-    const res = await s.site.call(name, args ?? {}, cfg.timeoutMs);
+    const res = await s.site.call(name, args ?? {}, cfg.timeoutMs, callId);
     return { content: [{ type: 'text', text: JSON.stringify(res) }], structuredContent: res, isError: !res?.ok };
   }
 
@@ -614,7 +654,17 @@ async function mcp(cfg) {
       }
       if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
       if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: { tools: toolList((await open()).defs) } });
-      if (method === 'tools/call') return send({ jsonrpc: '2.0', id, result: await callTool(params?.name, params?.arguments) });
+      if (method === 'tools/call') {
+        const result = await callTool(params?.name, params?.arguments, id);
+        if (cancelled.delete(id)) return; // the client cancelled it: no response (MCP cancellation)
+        return send({ jsonrpc: '2.0', id, result });
+      }
+      if (method === 'notifications/cancelled') {
+        // Cancel the call in the page: a generation stops, and so does a download it started (what it fetched is kept).
+        const c = calls.get(params?.requestId);
+        if (c) { cancelled.add(params.requestId); await c.site.abort(c.callId); }
+        return;
+      }
       if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } });
     } catch (e) {
       if (id === undefined) return;

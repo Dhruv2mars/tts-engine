@@ -25,14 +25,16 @@ async function networkFirst(req, navigate) {
     if (res.ok && res.type === 'basic') {
       // Keep the offline copy current without rewriting it on every load: a runtime file (cached by host.install) is
       // replaced only when its size changed (new code after a deploy); anything else goes to the shell cache.
-      const old = await (await caches.open(RUNTIME)).match(req);
+      const old = await (await caches.open(RUNTIME)).match(req, { ignoreVary: true });
       const len = res.headers.get('content-length');
       if (!old) { const copy = res.clone(); caches.open(SHELL).then((c) => c.put(req, copy)).catch(() => {}); }
       else if (len && old.headers.get('content-length') !== len) { const copy = res.clone(); caches.open(RUNTIME).then((c) => c.put(req, copy)).catch(() => {}); }
     }
     return res;
   } catch (err) {
-    const hit = (await caches.match(req)) ?? (navigate ? await caches.match(req, { ignoreSearch: true }) : undefined);
+    // ignoreVary: a server that sends "Vary: Origin" (vite preview does) would otherwise make a module script request
+    // (which carries Origin) miss the copy cached from a plain fetch.
+    const hit = (await caches.match(req, { ignoreVary: true })) ?? (navigate ? await caches.match(req, { ignoreSearch: true, ignoreVary: true }) : undefined);
     if (hit) return hit;
     throw err;
   }

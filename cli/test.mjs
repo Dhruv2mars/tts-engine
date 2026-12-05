@@ -8,7 +8,9 @@
 //   CLI   tools = the site's tool names; resolve (alias + unsupported) = the site's JSON; speak per model (cold, with the
 //         download) writes a valid WAV whose sha256 = the reference; warm call and stdin text give the same bytes;
 //         a cold call with the model cached; --no-gpu falls back to the CPU tier with the CPU reference's sha256;
-//         --no-daemon leaves no browser behind.
+//         --no-daemon leaves no browser behind; --accept-license: a RAIL-licensed model is refused without it
+//         (license_required), starts downloading with it (cut short by --timeout, which cancels the call in the page),
+//         and the acceptance and the partial download are kept.
 //   MCP   scripted stdio session: initialize, tools/list (same tools, speak takes output), tools/call speak twice
 //         (path + audio block + resource_link, same sha256), an error call.
 // Prints a check list and a timings table; exit 1 on any failure. Stops every browser it started and deletes the
@@ -31,6 +33,7 @@ const TEXT = 'The quick brown fox jumps over the lazy dog. Agents can fetch spee
 const MODELS = opt('models', 'sanjuoo7/indus-pocket-tts-hindi-onnx-inaya-weight8,onnx-community/Kokoro-82M-v1.0-ONNX').split(',');
 const CPU_MODEL = MODELS[0]; // has a gpu and a wasm tier
 const UNSUPPORTED = 'suno/bark-small';
+const RAIL = 'Supertone/supertonic-3'; // OpenRAIL-M: the first download needs --accept-license
 const BROWSER = opt('browser', helium);
 const home = opt('home', '') || await mkdtemp(join(tmpdir(), 'tts-engine-cli-test-'));
 const outDir = await mkdtemp(join(tmpdir(), 'tts-engine-cli-out-'));
@@ -203,6 +206,27 @@ try {
   const procs = await browserProcs();
   check('cli --no-daemon leaves no browser running', !st.json?.daemons?.gpu?.running && !st.json?.daemons?.nogpu?.running && !procs.length ? [] : [JSON.stringify(st.json?.daemons) + ' ' + procs.join(', ')]);
   time('one-shot CLI (--no-daemon), model cached', nd.ms, 'starts and closes its own browser');
+
+  // ---- --accept-license (Supertonic 3, OpenRAIL-M)
+  {
+    const r0 = await cli(['install', RAIL]);
+    check('cli install of a RAIL model without --accept-license -> license_required', r0.code === 1 && r0.json?.error?.code === 'license_required' && /--accept-license/.test(r0.json.error.hint ?? '')
+      && /https:\/\//.test(r0.json.error.message ?? '') ? [] : [JSON.stringify(r0.json ?? r0.stderr).slice(0, 300)]);
+    const rb = await cli(['resolve', RAIL]); // downloadBytes counts partly downloaded files as fetched
+    const r1 = await cli(['install', RAIL, '--accept-license', '--timeout', '8']);
+    check('cli install --accept-license starts the download (--timeout cancels it in the page)', r1.code === 2 && r1.json?.error?.code === 'timeout' && /cancelled in the page/.test(r1.json.error.message ?? '')
+      ? [] : [JSON.stringify(r1.json ?? r1.stderr).slice(0, 300)]);
+    await Bun.sleep(2000);
+    const r2 = await cli(['resolve', RAIL]);
+    const r3 = await cli(['resources']);
+    await Bun.sleep(2000);
+    const r4 = await cli(['resolve', RAIL]);
+    const kept = (rb.json?.model?.downloadBytes ?? 0) - (r2.json?.model?.downloadBytes ?? Infinity);
+    const stopped = r4.json?.model?.downloadBytes === r2.json?.model?.downloadBytes;
+    check('cli: acceptance remembered, partial download kept, download stopped', r2.json?.model?.licenseAcceptance === 'accepted' && kept > 4e6 && stopped && r3.json?.resources?.busy === false
+      ? [] : [JSON.stringify({ acceptance: r2.json?.model?.licenseAcceptance, kept, stopped, busy: r3.json?.resources?.busy })]);
+    console.error('  ' + RAIL + ': partial download kept ' + (kept / 1e6).toFixed(1) + ' MB');
+  }
 
   // ---- MCP: a scripted stdio session
   await cli(['stop']);

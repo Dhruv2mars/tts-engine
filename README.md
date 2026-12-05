@@ -23,6 +23,11 @@ as `/cli.mjs` and as an npm tarball `/cli.tgz` (built by `deploy/build.mjs`).
     npx -y https://tts-engine.d2m.workers.dev/cli.tgz speak ...        # without downloading the file first
     bunx --package https://tts-engine.d2m.workers.dev/cli.tgz tts-engine speak ...
 
+A model whose licence restricts use (Supertonic 3, OpenRAIL-M) needs `--accept-license` (tools: `accept_license: true`)
+for its first download; without it the call fails with `license_required` and a summary of the restrictions. The answer
+is remembered in the browser profile, shared with the page's own licence panel. Ctrl-C or `--timeout` cancels the call in
+the page; a cancelled download resumes on the next call. Many calls belong here (one warm page), not in URL mode.
+
 MCP (stdio): `tts-engine mcp` serves the site's tools, read from `ttsEngineTools.list()` at startup; `speak` writes the
 file and returns its path, plus an audio content block when it is 1 MB or less.
 
@@ -60,7 +65,9 @@ and serves the current tree).
 |---|---|---|
 | `recipe` | `public/recipes/<name>.json` matches the repo id | as listed: `gpu` (our WebGPU runtime), `wasm` (our WASM-threads engine), `stock` (unmodified onnxruntime-web) |
 | `generic` | no recipe, and Transformers.js runs the architecture (vits / MMS-TTS, speecht5, supertonic) from ONNX files | `stock` |
-| `unsupported` | gated or private repo, no ONNX files, unknown architecture, music model | none; `unsupportedReason` says what to do |
+| `unsupported` | gated repo, no ONNX files, unknown architecture, music model | none; `unsupportedReason` says what to do |
+
+A repo (or revision) that does not exist, or is private, rejects with an error whose `code` is `unknown_model`.
 
 The active tier is the first one the browser supports: WebGPU adapter + device -> `gpu`; cross-origin isolated with
 threads -> `wasm`; else `stock`. If a pack is unreachable, install falls back to the next tier and says so (state event
@@ -115,8 +122,10 @@ other revisions do not get its tiers.
 - One worker per loaded model; `unload()` destroys GPU devices and terminates the worker (WASM heaps go with it).
   Models unload after `idleUnloadMs` (default 5 s) without requests; the next `speak()` reloads (gpu tier ~0.2 s, reported
   in `timings.loadMs`).
-- `resources()`: GPU bytes (every buffer the worker created), WASM heaps, JS heap, `measureUserAgentSpecificMemory`,
-  storage per model.
+- `resources()`: GPU bytes (every buffer the worker created), WASM heaps, JS heap, storage per model, in milliseconds;
+  `resources({ detail: 'full' })` adds `measureUserAgentSpecificMemory` (seconds).
+- `install(ref, { signal, onProgress })` is cancellable: the download stops once every caller waiting for it has aborted
+  (`speak({ signal })` cancels a download it started), and the next install resumes from the partial files.
 
 ## Layout
 

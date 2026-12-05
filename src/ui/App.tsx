@@ -23,7 +23,6 @@ type Gate = { where: Where; model: PublicModel; restrictions: string | null; url
 type Download = InstallProgress & { name: string; t0: number; b0: number; at: number };
 
 const FORMATS = [{ value: 'wav', label: 'WAV (best quality)' }, { value: 'opus', label: 'Opus (small file)' }, { value: 'pcm', label: 'PCM (raw samples)' }];
-const CANCELLED = 'tts-engine:download-cancelled';
 
 function useHostState(getHost: Props['getHost']) {
   const [host, setHost] = useState<TtsHost | null>(null);
@@ -122,7 +121,7 @@ function ErrorText({ error }: { error: unknown }) {
   return <div role="alert"><p className="error">{message}</p>{hint ? <p className="muted">{hint}</p> : null}</div>;
 }
 
-function DownloadPanel({ d, onCancel }: { d: Download; onCancel: () => void }) {
+function DownloadPanel({ d, onCancel }: { d: Download; onCancel: (() => void) | null }) {
   const pct = d.totalBytes ? (100 * d.loadedBytes) / d.totalBytes : 0;
   const elapsed = (d.at - d.t0) / 1000, rate = elapsed > 1 ? (d.loadedBytes - d.b0) / elapsed : 0;
   const left = rate > 0 ? (d.totalBytes - d.loadedBytes) / rate : 0;
@@ -136,7 +135,7 @@ function DownloadPanel({ d, onCancel }: { d: Download; onCancel: () => void }) {
         <ProgressTrack><ProgressIndicator /></ProgressTrack>
       </Progress>
       <p className="muted small">{text}. Downloaded once from Hugging Face, then kept in this browser.</p>
-      <Button onClick={onCancel}>{L.cancel}</Button>
+      {onCancel ? <Button onClick={onCancel}>{L.cancel}</Button> : null}
     </div>
   );
 }
@@ -172,7 +171,7 @@ export function App({ getHost, webmcp }: Props) {
   const online = useOnline();
   const [webmcpApi, setWebmcpApi] = useState<string | null | undefined>(undefined);
   useEffect(() => { webmcp.then(setWebmcpApi); }, [webmcp]);
-  const [cancelled, setCancelled] = useState(() => { try { const s = sessionStorage.getItem(CANCELLED); sessionStorage.removeItem(CANCELLED); return s ? JSON.parse(s) as { name: string; loaded: number; total: number } : null; } catch { return null; } });
+  const [cancelled, setCancelled] = useState<{ name: string; loaded: number; total: number } | null>(null);
 
   const [busy, setBusy] = useState<Busy | null>(null);
   const [gate, setGate] = useState<Gate | null>(null);
@@ -188,15 +187,12 @@ export function App({ getHost, webmcp }: Props) {
     const g = gateFor(m, licFile);
     if (g) setGate({ where, model: m, ...g, go }); else { setGate(null); go(); }
   };
-  // Cancel: a generation stops through its AbortSignal. A download runs in the host's worker, which has no cancel yet
-  // (contract: install() takes no signal), so the page reloads, which stops it; finished and partial files are kept.
+  // Cancel: the call's AbortSignal stops a generation, and a download this page started (the host stops it once no other
+  // caller waits for it). Finished and partial files are kept, so the next Install or Speak continues the download.
   const cancel = () => {
-    if (download && download.phase !== 'done') {
-      try { sessionStorage.setItem(CANCELLED, JSON.stringify({ name: download.name, loaded: download.loadedBytes, total: download.totalBytes })); } catch { /* ignore */ }
-      location.reload();
-      return;
-    }
-    busy?.ctrl.abort();
+    if (!busy) return;
+    if (download && download.modelId === busy.model && download.phase !== 'done') setCancelled({ name: download.name, loaded: download.loadedBytes, total: download.totalBytes });
+    busy.ctrl.abort();
   };
 
   const [repo, setRepo] = useState('');
@@ -209,7 +205,7 @@ export function App({ getHost, webmcp }: Props) {
   };
   const install = async (m: PublicModel) => {
     const r = await call('install_model', { model: m.id }, 'add', m.id);
-    if (!r.ok) { setDetails((d) => ({ ...d, status: 'error', error: (r.error as { code?: string })?.code === 'aborted' ? { message: 'Cancelled.' } : r.error })); if (host) refresh(host).catch(() => {}); return; }
+    if (!r.ok) { setDetails((d) => ({ ...d, status: 'error', error: (r.error as { code?: string })?.code === 'aborted' ? { code: 'aborted', message: 'Download cancelled. What was downloaded is kept, so the next try continues from there.' } : r.error })); if (host) refresh(host).catch(() => {}); return; }
     setSpeechModel(m.id);
     setDetails((d) => (d.model?.id === m.id ? { status: 'done', model: { ...d.model, installed: true } } : d));
     if (host) await refresh(host).catch(() => {});
@@ -286,7 +282,7 @@ export function App({ getHost, webmcp }: Props) {
   const panelFor = (where: Where) => (
     <>
       {gate?.where === where ? <LicenceGate gate={gate} onAccept={() => { accept(gate.model.id, gate.model.license.name, gate.url); setGate(null); gate.go(); }} onDecline={() => setGate(null)} /> : null}
-      {download && (busy?.where ?? 'add') === where ? <DownloadPanel d={download} onCancel={cancel} /> : null}
+      {download && (busy?.where ?? 'add') === where ? <DownloadPanel d={download} onCancel={busy?.model === download.modelId ? cancel : null} /> : null}
     </>
   );
   const noGpu = resources && !resources.backend.webgpu;

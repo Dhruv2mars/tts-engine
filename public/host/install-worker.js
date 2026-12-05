@@ -2,13 +2,15 @@
 // Download worker (one per install, terminated when it ends). Streams each file from its URL straight into the local
 // store, hashing as bytes arrive, so no file is ever whole in memory. Resumes an interrupted file with an HTTP range
 // request from what was flushed to disk. A file is committed under its key only once its size and hash check out.
-// in:  { op: 'install', files: [{ key, bytes, url, sha256?, gitOid? }], storage, concurrency }  |  { op: 'abort' }
+// in:  { op: 'install', files: [{ key, bytes, url, sha256?, gitOid? }], storage, concurrency }  |  { op: 'abort' } (cancel:
+//      fetches stop, every open file is closed with what it has, partial files stay for a resume, then an AbortError)
 // out: { type: 'progress', key, loaded } (bytes of that file on disk so far)  |  { type: 'file', key, fetched, resumedFrom }
 //      { type: 'done' }  |  { type: 'error', key, message, status, network }
 import { Store } from './store.js';
 import { Sha256, gitBlobId } from './sha256.js';
 
 const ctl = new AbortController();
+let aborted = false; // the host asked to stop (as opposed to a failed file stopping the others)
 const READ = 4 * 1024 * 1024;
 
 /** @param {any} f @param {Store} store */
@@ -106,19 +108,22 @@ async function partReader(store, key) {
 }
 
 self.onmessage = async ({ data }) => {
-  if (data.op === 'abort') { ctl.abort(); return; }
+  if (data.op === 'abort') { aborted = true; ctl.abort(); return; }
   if (data.op !== 'install') return;
   let current = '';
   try {
     const store = await Store.open({ prefer: data.storage });
     const queue = [...data.files];
-    const run = async () => { while (queue.length) { const f = queue.shift(); current = f.key; await one(f, store); } };
+    const run = async () => { while (queue.length && !ctl.signal.aborted) { const f = queue.shift(); current = f.key; await one(f, store); } };
     // fail fast: one failed file stops the others (the host decides whether to fall back to another tier)
-    await Promise.all(Array.from({ length: Math.max(1, data.concurrency ?? 2) }, run));
+    const runs = Array.from({ length: Math.max(1, data.concurrency ?? 2) }, run);
+    try { await Promise.all(runs); }
+    catch (e) { ctl.abort(); await Promise.allSettled(runs); throw e; } // every file closed (partial files kept) before reporting
+    if (ctl.signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
     self.postMessage({ type: 'done' });
   } catch (e) {
     const err = /** @type {any} */ (e);
     ctl.abort();
-    self.postMessage({ type: 'error', key: err?.key ?? current, message: String(err?.message ?? err), status: err?.status ?? 0, network: !!err?.network, name: err?.name });
+    self.postMessage({ type: 'error', key: err?.key ?? current, message: String(err?.message ?? err), status: err?.status ?? 0, network: !!err?.network, name: ctl.signal.aborted && aborted ? 'AbortError' : err?.name });
   }
 };

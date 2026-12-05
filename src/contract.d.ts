@@ -31,7 +31,7 @@ export interface ModelInfo {
   license: { name: string; url: string; attribution: string }; // from the model card
   tiers: Tier[];              // tiers this model ships, best first
   activeTier: Tier | null;    // tier this browser will use (null if none is supported)
-  downloadBytes: number;      // bytes that install() fetches for activeTier
+  downloadBytes: number;      // bytes install() still has to fetch for activeTier: model files and runtime code not stored yet
   installed: boolean;         // all files for activeTier are in local storage and verified
   loaded: boolean;            // in memory and ready to speak
   /** Why activeTier is not the model's best tier this session, e.g. "pack ... is unreachable; falling back from gpu to wasm". */
@@ -46,6 +46,8 @@ export interface InstallProgress {
   modelId: string;
   phase: 'download' | 'verify' | 'done';
   loadedBytes: number;
+  /** Everything install() fetches for the active tier: model files plus the runtime code they need (ModelInfo.downloadBytes
+   *  of a model with nothing stored yet). Files already stored count as loaded. */
   totalBytes: number;
 }
 
@@ -62,16 +64,31 @@ export interface SpeakRequest {
    *  next request reloads it from local storage (no download). Default: the host's releaseAfterMs, 5000. 0 = keep it loaded
    *  until unload(). Sticky: applies to this model from this request on. */
   releaseAfterMs?: number;
+  /** Cancels this request. If the request is downloading the model, the download stops once no other caller is waiting
+   *  for it; the files and partial files stay in local storage and the next install resumes from them. */
   signal?: AbortSignal;
 }
 
 export interface ResourcesOptions {
-  agentMemory?: boolean;              // default true
+  /** fast (default): returns in milliseconds; memory.agentBytes is null. full: also waits for
+   *  performance.measureUserAgentSpecificMemory(), which can take several seconds (up to 8). */
+  detail?: 'fast' | 'full';
+  /** Old switch: true is detail 'full'. */
+  agentMemory?: boolean;
 }
 
 export interface LoadOptions {
   /** Same as SpeakRequest.releaseAfterMs. */
   releaseAfterMs?: number;
+  /** Cancels a download this load started (see InstallOptions.signal); loading itself is not interrupted. */
+  signal?: AbortSignal;
+}
+
+export interface InstallOptions {
+  /** Cancels this caller's wait. Several callers can wait for one install of a model; the download stops when every one
+   *  of them has aborted. Finished files and the partial file stay in local storage, and the next install resumes. */
+  signal?: AbortSignal;
+  onProgress?: (p: InstallProgress) => void;
 }
 
 export interface SpeakResult {
@@ -118,8 +135,9 @@ export interface TtsHost {
   listModels(): Promise<ModelInfo[]>;
   /** Look up any Hugging Face repo (metadata only, no weights): can we run it, on which tier, how big, what licence. */
   resolve(ref: ModelRef): Promise<ModelInfo>;
-  /** Download and verify every file for the model's active tier into local storage. Idempotent, resumable. */
-  install(modelId: string, onProgress?: (p: InstallProgress) => void): Promise<void>;
+  /** Download and verify every file for the model's active tier into local storage. Idempotent, resumable, cancellable
+   *  (options.signal; rejects with an AbortError). The second argument may also be an onProgress function. */
+  install(modelId: string, options?: InstallOptions | ((p: InstallProgress) => void)): Promise<void>;
   uninstall(modelId: string): Promise<void>;
   /** Bring an installed model into memory. speak() calls this itself; exposed so callers can pre-warm. */
   load(modelId: string, options?: LoadOptions): Promise<void>;
@@ -127,7 +145,7 @@ export interface TtsHost {
   unload(modelId?: string): Promise<void>;
   /** Installs and loads if needed, then generates. One request at a time; later calls queue. */
   speak(req: SpeakRequest): Promise<SpeakResult>;
-  /** agentMemory: false skips measureUserAgentSpecificMemory (it can take seconds); memory.agentBytes is then null. */
+  /** Fast by default (memory.agentBytes null); { detail: 'full' } adds measureUserAgentSpecificMemory, which takes seconds. */
   resources(options?: ResourcesOptions): Promise<Resources>;
   on(listener: (e: HostEvent) => void): () => void;
   readonly version: string;

@@ -61,13 +61,15 @@ export function createHost(): TtsHost {
     version: 'mock-0.2',
     async listModels() { return Promise.all([...new Set([FEATURED, ...installed])].map(info)); },
     resolve: (ref) => info(ref),
-    async install(id, onProgress) {
+    async install(id, o) {
+      const { signal, onProgress } = typeof o === 'function' ? { signal: undefined, onProgress: o } : (o ?? {});
       const m = await info(id);
       if (!m.activeTier) throw new Error(id + ' cannot run here');
       const total = m.downloadBytes;
       if (installed.has(m.id)) { onProgress?.({ modelId: m.id, phase: 'done', loadedBytes: total, totalBytes: total }); return; }
       emit({ type: 'state', model: m.id, state: 'installing' });
       for (let i = 0; i <= 4; i++) {
+        if (signal?.aborted) { emit({ type: 'state', model: m.id, state: 'error', detail: 'cancelled' }); throw new DOMException('aborted', 'AbortError'); }
         const p = { modelId: m.id, phase: 'download' as const, loadedBytes: (total * i) / 4, totalBytes: total };
         onProgress?.(p); emit({ type: 'install-progress', progress: p });
         await new Promise((r) => setTimeout(r, 60));
@@ -80,7 +82,7 @@ export function createHost(): TtsHost {
     async uninstall(id) { const l = loaded.get(id); if (l?.timer) clearTimeout(l.timer); loaded.delete(id); installed.delete(id); save(); emit({ type: 'state', model: id, state: 'unloaded' }); },
     async load(id, o) {
       if (o?.releaseAfterMs !== undefined) policy.set(id, o.releaseAfterMs);
-      if (!installed.has(id)) await host.install(id);
+      if (!installed.has(id)) await host.install(id, { signal: o?.signal });
       const ms = policy.get(id) ?? 5000;
       const l = loaded.get(id);
       if (!l?.heap) {
@@ -103,7 +105,7 @@ export function createHost(): TtsHost {
         if (format === 'opus') throw new Error('the mock host encodes wav and pcm only');
         const t0 = performance.now();
         const wasLoaded = !!loaded.get(m.id)?.heap, wasReleased = loaded.has(m.id) && !wasLoaded;
-        await host.load(m.id, req.releaseAfterMs === undefined ? undefined : { releaseAfterMs: req.releaseAfterMs });
+        await host.load(m.id, { ...(req.releaseAfterMs === undefined ? {} : { releaseAfterMs: req.releaseAfterMs }), signal: req.signal });
         const lm = loaded.get(m.id)!;
         if (lm.timer) { clearTimeout(lm.timer); lm.timer = null; }
         const loadMs = wasLoaded ? 0 : performance.now() - t0;

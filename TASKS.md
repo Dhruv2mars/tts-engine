@@ -43,6 +43,6 @@ Decisions:
   - [ ] host fixes from P3-G (after P3-F, small, do myself): install() AbortSignal (UI Cancel reloads page today); resources() default 7-8 s; sw.js caches.match ignoreVary; resolve of a missing repo must fail with unknown_model (returns unsupported + licence unknown); Kokoro size 111.9 vs 95.5 MB; list new UI controls in agents.md
   - [x] fix bench/agent-e2e/run.mjs docs check (done by P3-F): compare against withCliDocs(renderDocs(kind), url) (after P3-F)
   - [x] 5 Dec: full suite green on combined tree; committed 863690a + pushed; deployed (live smoke 170/170, live e2e 8/8 rows); live CLI: Kokoro + Indus Pocket WAVs from a fresh profile (~22 s cold incl. download)
-  - [ ] P3-I (Opus): abortable install, fast resources(), sw ignoreVary, unknown_model for missing repos, Kokoro size, Kokoro language, accept_license / license_required for agents, docs (prefer CLI/?ui=0 over URL mode)
-  - [ ] after P3-I: verify, commit, redeploy, live checks
+  - [x] P3-I (Opus): abortable install, fast resources(), sw ignoreVary, unknown_model for missing repos, Kokoro size, Kokoro language, accept_license / license_required for agents, docs (prefer CLI/?ui=0 over URL mode)
+  - [x] after P3-I: my full suite green (selftest all passed, e2e bridge 10/10 webmcp 14/14 js 18/18 url 15/15 x GPU on/off, cli 30/30, deploy 116/116 + current 170/170); commit, redeploy
   - [ ] (superseded) after P3-F/G/H: agent-side accept_license flag; full verification (typecheck, build, selftest, e2e all paths, deploy test); commit; deploy; e2e + CLI against live URL

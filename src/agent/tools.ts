@@ -2,6 +2,7 @@
 // URL mode, and the generated /llms.txt and /agents.md. Handlers are thin calls into TtsHost (src/contract.d.ts)
 // and never throw: failures resolve { ok: false, error: { code, message, hint?, valid? } }.
 import type { ModelInfo, SpeakResult, TtsHost } from '../contract';
+import { accept, accepted, licenceFile, restricted } from './licence';
 
 export type Json = Record<string, unknown>;
 export type ToolErrorBody = { code: string; message: string; hint?: string; valid?: unknown[] };
@@ -69,14 +70,15 @@ export const publicModel = (m: ModelInfo) => ({
   ...(m.resolvedFrom ? { resolvedFrom: m.resolvedFrom, aliasNote: m.aliasNote ?? '' } : {}),
 });
 
-const checkAbort = (signal?: AbortSignal) => { if (signal?.aborted) throw new ToolFailure('aborted', 'The call was cancelled.'); };
+export const ABORTED_MESSAGE = 'The call was cancelled. Downloaded and partly downloaded files are kept, so the next install_model, load_model or speak of this model resumes the download.';
+const checkAbort = (signal?: AbortSignal) => { if (signal?.aborted) throw new ToolFailure('aborted', ABORTED_MESSAGE); };
 
 /** Resolve even when the host ignores the signal, so a cancelled call returns at once. */
 function abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return p;
   checkAbort(signal);
   return new Promise<T>((resolve, reject) => {
-    const on = () => reject(new ToolFailure('aborted', 'The call was cancelled.'));
+    const on = () => reject(new ToolFailure('aborted', ABORTED_MESSAGE));
     signal.addEventListener('abort', on, { once: true });
     p.then(resolve, reject).finally(() => signal.removeEventListener('abort', on));
   });
@@ -105,6 +107,32 @@ async function resolveModel(host: TtsHost, raw: string, signal?: AbortSignal): P
   }
 }
 
+/** "en" -> "en-US" when the model lists "en-US" (same rule as the host): equal, or one tag a prefix of the other at a
+ *  subtag boundary, case-insensitive. */
+export function matchLanguage(want: string, langs: string[]): string | undefined {
+  const w = want.toLowerCase();
+  return langs.find((l) => l.toLowerCase() === w) ?? langs.find((l) => { const x = l.toLowerCase(); return x.startsWith(w + '-') || w.startsWith(x + '-'); });
+}
+
+/** Licences with use-based restrictions (OpenRAIL-M and the like) need accept_license: true before the model's first
+ *  download; the answer is remembered in this browser, shared with the page's own licence panel (src/agent/licence.ts). */
+async function requireLicence(m: ModelInfo, acceptLicense: unknown) {
+  if (m.installed) return;
+  const r = restricted(m, await licenceFile());
+  if (!r || accepted(m.id, m.license.name)) return;
+  if (acceptLicense === true) { accept(m.id, m.license.name, r.url, 'agent'); return; }
+  const terms = r.restrictions ? ' In short (' + r.restrictions.replace(/\s*Read the full licen[cs]e[^.]*\.\s*$/i, '').replace(/^([^:]+):\s*/, '$1): ') : '';
+  throw new ToolFailure('license_required', '"' + m.id + '" is licensed under ' + r.name + ', which restricts how the model and the speech it makes may be used, so its first download needs your explicit acceptance.' + terms
+    + (terms.endsWith('.') ? '' : '.') + ' Full licence: ' + r.url + '.',
+  { hint: 'Read the licence. If you, and the person you act for, accept its terms, call again with accept_license: true (CLI: --accept-license). This browser then remembers the acceptance, as the page\'s "Accept licence and continue" button does.' });
+}
+
+/** Adds licenseAcceptance ("required" | "accepted") to a model whose licence restricts use. */
+async function withLicence<M extends ReturnType<typeof publicModel>>(m: M): Promise<M & { licenseAcceptance?: 'required' | 'accepted' }> {
+  const r = restricted(m, await licenceFile());
+  return r ? { ...m, licenseAcceptance: accepted(m.id, m.license.name) ? 'accepted' : 'required' } : m;
+}
+
 async function requireRunnable(host: TtsHost, m: ModelInfo) {
   if (m.support === 'unsupported') {
     throw new ToolFailure('unsupported_model', '"' + m.id + '" cannot run in this app: ' + (m.unsupportedReason ?? 'no recipe or generic loader handles it') + '.',
@@ -120,7 +148,7 @@ const errorSchema = {
   type: 'object',
   description: 'Present only when ok is false.',
   properties: {
-    code: { type: 'string', description: 'invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | aborted | host_error' },
+    code: { type: 'string', description: 'invalid_input | unknown_tool | unknown_model | unsupported_model | unknown_voice | no_supported_tier | license_required | aborted | host_error' },
     message: { type: 'string', description: 'What went wrong, in one sentence.' },
     hint: { type: 'string', description: 'What to change before retrying.' },
     valid: { type: 'array', description: 'Accepted values, e.g. runnable model ids or voice ids.' },
@@ -158,7 +186,12 @@ const modelOut = {
     tierNote: { type: 'string', description: 'Why activeTier is not the best tier this session (e.g. a pack was unreachable and it fell back).' },
     resolvedFrom: { type: 'string', description: 'The ref you passed, when it named another repo this app maps to id (e.g. a PyTorch-only original to its ONNX export).' },
     aliasNote: { type: 'string', description: 'Why resolvedFrom maps to id.' },
+    licenseAcceptance: { type: 'string', enum: ['required', 'accepted'], description: 'Present when the licence restricts use (e.g. OpenRAIL-M): required means the first download needs accept_license: true; accepted means this browser has accepted it.' },
   },
+};
+const acceptProp = {
+  type: 'boolean',
+  description: 'Accept the model\'s licence. Needed only for licences with use-based restrictions (e.g. Supertonic 3, OpenRAIL-M; resolve_model shows licenseAcceptance "required"), before the first download; without it such a call fails with license_required, whose message summarises the restrictions and links the licence. Remembered in this browser.',
 };
 const releaseProp = {
   type: 'integer', minimum: 0, maximum: 86_400_000,
@@ -196,7 +229,7 @@ export const TOOLS: ToolDef[] = [
     outputSchema: out({ models: { type: 'array', items: modelOut } }, ['models']),
     annotations: { readOnlyHint: true },
     example: { args: {}, result: { ok: true, models: [exModel] } },
-    async run(host) { return { ok: true, models: (await host.listModels()).map(publicModel) }; },
+    async run(host) { return { ok: true, models: await Promise.all((await host.listModels()).map((m) => withLicence(publicModel(m)))) }; },
   },
   {
     name: 'resolve_model',
@@ -206,13 +239,13 @@ export const TOOLS: ToolDef[] = [
     outputSchema: out({ model: modelOut }, ['model']),
     annotations: { readOnlyHint: true },
     example: { args: { model: 'https://huggingface.co/' + EXAMPLE_MODEL }, result: { ok: true, model: exModel } },
-    async run(host, { model }, { signal }) { return { ok: true, model: publicModel(await resolveModel(host, model, signal)) }; },
+    async run(host, { model }, { signal }) { return { ok: true, model: await withLicence(publicModel(await resolveModel(host, model, signal))) }; },
   },
   {
     name: 'install_model',
     title: 'Install a model',
-    description: 'Download a model\'s files for this browser\'s tier from Hugging Face into local storage and verify them. Idempotent and resumable. Optional: speak installs on demand; call this to pre-fetch.',
-    inputSchema: { type: 'object', properties: { model: modelProp }, required: ['model'], additionalProperties: false },
+    description: 'Download a model\'s files for this browser\'s tier from Hugging Face into local storage and verify them. Idempotent and resumable: a cancelled or interrupted download keeps what it fetched and the next call continues from there. Optional: speak installs on demand; call this to pre-fetch. A model whose licence restricts use (licenseAcceptance "required") needs accept_license: true the first time.',
+    inputSchema: { type: 'object', properties: { model: modelProp, accept_license: acceptProp }, required: ['model'], additionalProperties: false },
     outputSchema: out({
       model: { type: 'string' }, tier: { type: 'string' },
       downloadBytes: { type: 'integer' }, storageBytes: { type: ['integer', 'null'], description: 'Bytes the model occupies in local storage now.' },
@@ -220,11 +253,12 @@ export const TOOLS: ToolDef[] = [
     }, ['model', 'tier', 'downloadBytes', 'alreadyInstalled', 'ms']),
     annotations: { idempotentHint: true },
     example: { args: { model: EXAMPLE_MODEL }, result: { ok: true, model: EXAMPLE_MODEL, tier: 'gpu', downloadBytes: 92_000_000, storageBytes: 92_000_000, alreadyInstalled: false, ms: 8123 } },
-    async run(host, { model }, { signal, onProgress }) {
+    async run(host, { model, accept_license }, { signal, onProgress }) {
       const m = await resolveModel(host, model, signal);
       await requireRunnable(host, m);
+      await requireLicence(m, accept_license);
       const t0 = performance.now();
-      await abortable(host.install(m.id, (p) => onProgress?.({ ...p })), signal);
+      await abortable(host.install(m.id, { signal, onProgress: (p) => onProgress?.({ ...p }) }), signal);
       const res = await host.resources();
       return { ok: true, model: m.id, tier: m.activeTier, downloadBytes: m.downloadBytes, storageBytes: res.storage.perModel[m.id] ?? null,
         alreadyInstalled: m.installed, ms: Math.round(performance.now() - t0) };
@@ -234,16 +268,17 @@ export const TOOLS: ToolDef[] = [
     name: 'load_model',
     title: 'Load a model into memory',
     description: 'Bring a model into memory ahead of speak (installs it first if needed) and set how long it stays there after its last request. Optional: speak loads on demand. By default a model is released 5000 ms after its last request so an idle page costs almost nothing; the next speak reloads it from local storage (no download) and reports the reload time.',
-    inputSchema: { type: 'object', properties: { model: modelProp, releaseAfterMs: releaseProp }, required: ['model'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { model: modelProp, releaseAfterMs: releaseProp, accept_license: acceptProp }, required: ['model'], additionalProperties: false },
     outputSchema: out({ model: { type: 'string' }, tier: { type: 'string' }, loadMs: { type: 'number', description: 'Time to load (0 when it was already loaded).' }, releaseAfterMs: { type: 'number' }, resources: resourcesOut }, ['model', 'tier', 'loadMs', 'releaseAfterMs', 'resources']),
     annotations: { idempotentHint: true },
     example: { args: { model: EXAMPLE_MODEL, releaseAfterMs: 60000 }, result: { ok: true, model: EXAMPLE_MODEL, tier: 'gpu', loadMs: 140, releaseAfterMs: 60000, resources: { '…': 'as get_resources' } } },
-    async run(host, { model, releaseAfterMs }, { signal, onProgress }) {
+    async run(host, { model, releaseAfterMs, accept_license }, { signal, onProgress }) {
       const m = await resolveModel(host, model, signal);
       await requireRunnable(host, m);
+      await requireLicence(m, accept_license);
       const off = onProgress ? host.on((e) => { if (e.type === 'install-progress' && e.progress.modelId === m.id) onProgress({ ...e.progress }); }) : null;
       const t0 = performance.now();
-      try { await abortable(host.load(m.id, releaseAfterMs === undefined ? undefined : { releaseAfterMs }), signal); }
+      try { await abortable(host.load(m.id, { ...(releaseAfterMs === undefined ? {} : { releaseAfterMs }), signal }), signal); }
       finally { off?.(); }
       const loadMs = m.loaded ? 0 : Math.round(performance.now() - t0);
       const res = await host.resources();
@@ -264,8 +299,9 @@ export const TOOLS: ToolDef[] = [
         format: { type: 'string', enum: ['wav', 'opus', 'pcm'], default: 'wav', description: 'wav: 16-bit PCM WAV. opus: Ogg Opus, about 10x smaller. pcm: raw samples, no header.' },
         seed: { type: 'integer', minimum: 0, maximum: 4294967295, description: 'Fixes sampling noise so the output is reproducible.' },
         delivery: { type: 'string', enum: ['inline', 'download', 'url'], description: 'How to return the audio. Default: inline under ' + INLINE_LIMIT_BYTES + ' bytes, else download.' },
-        language: { type: 'string', description: 'BCP 47 code of the text\'s language, one of the model\'s languages (multilingual models use it). Default: the model detects it.' },
+        language: { type: 'string', description: 'BCP 47 code of the text\'s language, one of the model\'s languages ("en" matches "en-US"). Multilingual models use it to pick the language; Kokoro ("en-US", "hi") puts all of the text through that phonemizer voice. Default: the model detects it (Kokoro: Devanagari runs as hi, Latin runs as en-US, so Hinglish works).' },
         releaseAfterMs: releaseProp,
+        accept_license: acceptProp,
       },
       required: ['model', 'text'],
       additionalProperties: false,
@@ -298,9 +334,10 @@ export const TOOLS: ToolDef[] = [
       }
       if (!String(args.text).trim()) throw new ToolFailure('invalid_input', 'text is blank.', { hint: 'Pass the words to speak.' });
       const format: 'wav' | 'opus' | 'pcm' = args.format ?? 'wav';
-      if (args.language !== undefined && m.languages.length && !m.languages.includes(args.language)) {
+      if (args.language !== undefined && m.languages.length && !matchLanguage(args.language, m.languages)) {
         throw new ToolFailure('invalid_input', 'Model "' + m.id + '" does not list language "' + args.language + '".', { hint: 'Omit language to let the model detect it, or use one of valid.', valid: m.languages });
       }
+      await requireLicence(m, args.accept_license);
       const off = onProgress ? host.on((e) => { if (e.type === 'install-progress' && e.progress.modelId === m.id) onProgress({ ...e.progress }); }) : null;
       let r: SpeakResult;
       try { r = await abortable(host.speak({ model: m.id, text: args.text, voice, format, seed: args.seed, language: args.language, releaseAfterMs: args.releaseAfterMs, signal }), signal); }
@@ -321,12 +358,12 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'get_resources',
     title: 'Report memory and storage',
-    description: 'Report what the engine costs the machine now: WebGPU and thread support, GPU bytes, WASM heap bytes, JS heap, local storage per model, which models are loaded on which tier, and whether a generation is running.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'Report what the engine costs the machine now: WebGPU and thread support, GPU bytes, WASM heap bytes, JS heap, local storage per model (a partial download counts), which models are loaded on which tier, and whether a download or generation is running. Answers in milliseconds; detail "full" adds memory.agentBytes (the browser\'s own measurement of the page), which takes several seconds.',
+    inputSchema: { type: 'object', properties: { detail: { type: 'string', enum: ['fast', 'full'], default: 'fast', description: 'fast (default): answers in milliseconds, memory.agentBytes is null. full: also measures memory.agentBytes with performance.measureUserAgentSpecificMemory(), which takes several seconds (up to 8).' } }, additionalProperties: false },
     outputSchema: out({ resources: resourcesOut }, ['resources']),
     annotations: { readOnlyHint: true },
     example: { args: {}, result: { ok: true, resources: { backend: { webgpu: true, adapter: 'apple m1', crossOriginIsolated: true, threads: 4 }, memory: { gpuBytes: 180_000_000, wasmHeapBytes: 0, jsHeapBytes: 9_000_000, agentBytes: null }, storage: { usedBytes: 92_000_000, quotaBytes: 60_000_000_000, perModel: { [EXAMPLE_MODEL]: 92_000_000 } }, loaded: [{ model: EXAMPLE_MODEL, tier: 'gpu', state: 'loaded', gpuBytes: 180_000_000, wasmHeapBytes: 0, idleMs: 1200, releaseAfterMs: 5000, loadMs: 140 }], busy: false } } },
-    async run(host) { return { ok: true, resources: await host.resources() }; },
+    async run(host, { detail }) { return { ok: true, resources: await host.resources(detail === 'full' ? { detail: 'full' } : {}) }; },
   },
   {
     name: 'unload_model',
@@ -373,6 +410,7 @@ export const TOOLS: ToolDef[] = [
 ];
 
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
+const HOST_CODES = new Set(['invalid_input', 'unknown_model', 'unsupported_model', 'unknown_voice', 'no_supported_tier', 'license_required']);
 
 function fail(code: string, message: string, extra: { hint?: string; valid?: unknown[] } = {}): ToolResult {
   const error: ToolErrorBody = { code, message };
@@ -426,8 +464,10 @@ export async function callTool(getHost: () => Promise<TtsHost>, name: string, ar
     return await tool.run(host, args ?? {}, ctx);
   } catch (e) {
     if (e instanceof ToolFailure) return fail(e.code, e.message, e.extra);
-    const err = e as Error;
-    if (err?.name === 'AbortError' || ctx.signal?.aborted) return fail('aborted', 'The call was cancelled.');
+    const err = e as Error & { code?: unknown; hint?: string; valid?: unknown[] };
+    if (err?.name === 'AbortError' || ctx.signal?.aborted) return fail('aborted', ABORTED_MESSAGE);
+    // host errors that carry a tool error code (e.g. invalid_input for a language the model does not speak)
+    if (typeof err?.code === 'string' && HOST_CODES.has(err.code)) return fail(err.code, String(err.message), { hint: err.hint, valid: err.valid });
     return fail('host_error', String(err?.message ?? err), { hint: 'Call get_resources, then retry once; if it repeats, try another model or format.' });
   }
 }

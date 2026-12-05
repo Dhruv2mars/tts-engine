@@ -1,7 +1,8 @@
 // Kokoro-82M v1.0 ONNX driver with an eSpeak NG front-end. eSpeak NG runs as its own program in its own Worker
 // (engine/espeak.js); this driver only sends it text and gets phonemes back.
-// G2P mode "runs": each script run is phonemised in its own language (Devanagari -> hi, Latin -> en-US)
+// G2P mode "runs" (default): each script run is phonemised in its own language (Devanagari -> hi, Latin -> en-US)
 // and the phoneme strings are joined into ONE utterance, so a single voice vector speaks Hinglish in one pass.
+// "espeak-hi" / "espeak-en": the whole text in one eSpeak voice (inc/hi, gmw/en-US), for an explicit language.
 
 const VOCAB = '$;:,.!?—…"()“” ̃ʣʥʦʨᵝꭧAIOQSTWYᵊabcdefhijklmnopqrstuvwxyzɑɐɒæβɔɕçɖðʤəɚɛɜɟɡɥɨɪʝɯɰŋɳɲɴøɸθœɹɾɻʁɽʂʃʈʧʊʋʌɣɤχʎʒʔˈˌːʰʲ↓→↗↘ᵻ';
 let V2I = new Map(); // filled from the model's own tokenizer.json (ids are NOT contiguous)
@@ -54,6 +55,7 @@ export class KokoroEngine {
       if (!part) continue;
       if (PUNCT.test(part)) { out = out.trimEnd() + part.replace(/।/g, '.').replace(/\n/g, ' ') + ' '; continue; }
       const anyHi = /[ऀ-ॿ]/.test(part);
+      if (mode === 'espeak-en') { out += await this.espeakIPA(part, 'gmw/en-US', 'en') + ' '; continue; } // language given: en-US
       if (mode === 'espeak-hi' || !/[A-Za-z]/.test(part) || !anyHi) {
         // single language segment (or let espeak's own hi->en switch handle Latin words)
         out += (anyHi || mode === 'espeak-hi' ? await this.espeakIPA(part, 'inc/hi', 'hi') : await this.espeakIPA(part, 'gmw/en-US', 'en')) + ' ';
