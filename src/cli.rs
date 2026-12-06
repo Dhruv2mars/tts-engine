@@ -49,7 +49,7 @@ BACKGROUND ENGINE
   TTE_SERVE=0 runs each request in its own process instead.
 
 UPDATES
-  Before a command (at most every TTE_UPDATE_MINUTES, default 15) the CLI installs a newer release
+  Before a command (at most every TTE_UPDATE_MINUTES, default 1440 = daily) the CLI installs a newer release
   if one is published, then runs the command with it. tts-engine update checks now;
   TTE_NO_UPDATE=1 turns this off.";
 

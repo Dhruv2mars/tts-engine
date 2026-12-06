@@ -1,5 +1,5 @@
 //! Self-update. Release binaries (built with TTE_SELF_UPDATE set) check the published version before a command
-//! runs, at most once every TTE_UPDATE_MINUTES (default 15; 0 = every run). When a newer release exists they install its binary for this target over this
+//! runs, at most once every TTE_UPDATE_MINUTES (default 1440, once a day; 0 = every run). When a newer release exists they install its binary for this target over this
 //! one (SHA-256 checked against the release's SHA256SUMS) and run the command again with it. Offline or failed
 //! checks never stop the command. TTE_NO_UPDATE=1 turns it off; `tts-engine update` checks now.
 
@@ -13,8 +13,8 @@ const HF_RAW: &str = "https://huggingface.co/Dhruv2mars/tts-engine/raw";
 const GH: &str = "https://github.com/Dhruv2mars/tts-engine/releases";
 /// How often to check: a check costs one HTTPS request, which can take seconds through a sandbox proxy.
 fn interval() -> Duration {
-    let m = std::env::var("TTE_UPDATE_MINUTES").ok().and_then(|v| v.parse::<f64>().ok()).filter(|m| *m >= 0.0).unwrap_or(15.0);
-    Duration::try_from_secs_f64(m * 60.0).unwrap_or(Duration::from_secs(15 * 60))
+    let m = std::env::var("TTE_UPDATE_MINUTES").ok().and_then(|v| v.parse::<f64>().ok()).filter(|m| *m >= 0.0).unwrap_or(1440.0);
+    Duration::try_from_secs_f64(m * 60.0).unwrap_or(Duration::from_secs(24 * 3600))
 }
 
 /// Whether this binary updates itself (release build, not turned off, not just updated).

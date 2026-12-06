@@ -100,3 +100,5 @@ replacing itself from a published release and finishing the command, on macOS an
   15) instead of every minute. Proof: a 0.2.99 build updated itself to the published 0.3.1 via raw/
 - [x] 0.3.2 reviewed (sol-loop, 2 rounds: approved), merged (trail #113), released; on Madhav's machine: tts-engine update
   through his proxy ok in 4.4 s (updated false, 0.3.2), speak 2.6 s wall
+- [x] 0.3.3: update check once a day by default (owner: releases are rare); TTE_UPDATE_MINUTES still overrides
+- [ ] 0.3.3 released; Madhav's 0.3.2 picks it up by itself on a normal command (end-to-end proof of self-update)
