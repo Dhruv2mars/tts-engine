@@ -1,6 +1,6 @@
-//! Background engine. \`speak\` hands its request to a resident \`tts-engine serve\` process that keeps the
+//! Background engine. `speak` hands its request to a resident `tts-engine serve` process that keeps the
 //! model mapped and the codec and tokenizer loaded, so repeated requests skip setup. The engine exits after
-//! \`TTE_IDLE_MINUTES\` (default 15) without a request, which frees its memory; the next \`speak\` starts it again.
+//! `TTE_IDLE_MINUTES` (default 15) without a request, which frees its memory; the next `speak` starts it again.
 //! The caller passes its stdin, stdout, stderr and working directory as file descriptors, so the engine reads and
 //! writes exactly what an in-process run would. Requests run one at a time.
 
@@ -36,7 +36,7 @@ fn idle() -> Duration {
 
 // ------------------------------------------------------------------ caller side
 
-/// Runs \`speak\` in the background engine, starting it when none runs. None: use this process instead
+/// Runs `speak` in the background engine, starting it when none runs. None: use this process instead
 /// (TTE_SERVE=0, no model yet, or the engine could not be reached before it accepted the request).
 pub fn speak(args: &[String]) -> Option<Res<()>> {
     if std::env::var("TTE_SERVE").is_ok_and(|v| v == "0") || !crate::fetch::model_dir().join("model.tte").exists() {
@@ -271,7 +271,7 @@ fn handle(conn: UnixStream, key: &str, store: &Store, warm: &crate::cli::Warm) -
     false
 }
 
-/// Runs \`f\` with the caller's stdin, stdout, stderr and working directory in place of this process's.
+/// Runs `f` with the caller's stdin, stdout, stderr and working directory in place of this process's.
 fn with_caller_io<T>(fds: &[OwnedFd], f: impl FnOnce() -> Res<T>) -> Res<T> {
     let here = std::fs::File::open(".").map_err(|e| e.to_string())?;
     let saved: Vec<RawFd> = (0..3).map(|i| unsafe { libc::dup(i) }).collect();

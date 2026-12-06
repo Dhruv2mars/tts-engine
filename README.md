@@ -86,7 +86,7 @@ a sandbox forbids Unix sockets, or an engine it starts exits before listening, `
 at once.
 
 **Updates.** Installed binaries update themselves. Before `speak`, `voice`, `fetch`, `info` or `bench` runs (at most
-once a minute), the CLI reads the published version from Hugging Face (GitHub Releases as a fallback). When a newer
+every `TTE_UPDATE_MINUTES`, default 15, since a check can take seconds through a slow proxy; 0 = every run), the CLI reads the published version from Hugging Face (GitHub Releases as a fallback). When a newer
 version exists, it downloads that release's binary for this machine, checks its SHA-256 against the release's
 `SHA256SUMS` and that it runs, puts it in place, and runs the same command with it. Offline or failed checks never
 stop a command. `TTE_NO_UPDATE=1` turns this off, and `tts-engine update` checks now. Builds from source do not update
@@ -105,6 +105,7 @@ Environment switches, for tuning and comparisons (the defaults are the measured 
 | `TTE_SERVE=0` | no background engine: every `speak` loads the model in its own process |
 | `TTE_IDLE_MINUTES=N` | minutes without a request before the background engine exits (default 15) |
 | `TTE_NO_UPDATE=1` | no self-update |
+| `TTE_UPDATE_MINUTES=N` | minutes between update checks (default 15; 0 = before every command) |
 
 Languages (from the model card): Chinese, Cantonese, English, Japanese, Korean, German, French, Spanish, Italian,
 Russian, Portuguese, Dutch, Polish, Arabic, Finnish, Hindi, Indonesian, Malay, Norwegian, Swedish, Thai, Turkish,

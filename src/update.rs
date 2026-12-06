@@ -1,7 +1,7 @@
 //! Self-update. Release binaries (built with TTE_SELF_UPDATE set) check the published version before a command
-//! runs, at most once a minute. When a newer release exists they install its binary for this target over this
+//! runs, at most once every TTE_UPDATE_MINUTES (default 15; 0 = every run). When a newer release exists they install its binary for this target over this
 //! one (SHA-256 checked against the release's SHA256SUMS) and run the command again with it. Offline or failed
-//! checks never stop the command. TTE_NO_UPDATE=1 turns it off; \`tts-engine update\` checks now.
+//! checks never stop the command. TTE_NO_UPDATE=1 turns it off; `tts-engine update` checks now.
 
 use crate::store::Res;
 use sha2::{Digest, Sha256};
@@ -9,8 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const HF: &str = "https://huggingface.co/Dhruv2mars/tts-engine/resolve";
+const HF_RAW: &str = "https://huggingface.co/Dhruv2mars/tts-engine/raw";
 const GH: &str = "https://github.com/Dhruv2mars/tts-engine/releases";
-const INTERVAL: Duration = Duration::from_secs(60);
+/// How often to check: a check costs one HTTPS request, which can take seconds through a sandbox proxy.
+fn interval() -> Duration {
+    let m = std::env::var("TTE_UPDATE_MINUTES").ok().and_then(|v| v.parse::<f64>().ok()).filter(|m| *m >= 0.0).unwrap_or(15.0);
+    Duration::from_secs_f64(m * 60.0)
+}
 
 /// Whether this binary updates itself (release build, not turned off, not just updated).
 pub fn enabled() -> bool {
@@ -42,13 +47,15 @@ fn get(url: &str, timeout: Duration) -> Res<Vec<u8>> {
 
 /// The newest published release: (tag, URLs of directories holding its files, to try in order).
 fn latest() -> Res<(String, Vec<String>)> {
-    let quick = Duration::from_secs(3);
+    // generous: a sandbox proxy was measured at 4-8 s per HTTPS connection
+    let quick = Duration::from_secs(20);
     let tag = |b: Vec<u8>| String::from_utf8_lossy(&b).trim().to_string();
     if let Ok(base) = std::env::var("TTE_UPDATE_URL") {
         let base = base.trim_end_matches('/').to_string();
         return Ok((tag(get(&format!("{base}/VERSION"), quick)?), vec![base]));
     }
-    let t = match get(&format!("{HF}/main/VERSION"), quick) {
+    // raw/ serves the small file directly (resolve/ redirects: a second round trip through the proxy)
+    let t = match get(&format!("{HF_RAW}/main/VERSION"), quick) {
         Ok(b) => tag(b),
         Err(e) => tag(get(&format!("{GH}/latest/download/VERSION"), quick).map_err(|g| format!("{e}; {g}"))?),
     };
@@ -60,11 +67,11 @@ fn stamp() -> PathBuf {
     crate::fetch::home().join("update-check")
 }
 
-/// Checks for a newer release (unless one was checked within the last minute, or \`force\`) and installs it.
+/// Checks for a newer release (unless one was checked within the interval, or `force`) and installs it.
 /// Returns the new version and the path of the replaced binary.
 pub fn check(force: bool) -> Res<Option<(String, PathBuf)>> {
     let st = stamp();
-    if !force && std::fs::metadata(&st).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < INTERVAL) {
+    if !force && std::fs::metadata(&st).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < interval()) {
         return Ok(None);
     }
     if let Some(d) = st.parent() { let _ = std::fs::create_dir_all(d); }
@@ -73,7 +80,7 @@ pub fn check(force: bool) -> Res<Option<(String, PathBuf)>> {
     if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return if force { Err("another tts-engine is updating right now; run tts-engine update again in a moment".into()) } else { Ok(None) };
     }
-    if !force && std::fs::metadata(&st).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < INTERVAL) {
+    if !force && std::fs::metadata(&st).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < interval()) {
         return Ok(None); // checked by the updater that held the lock
     }
     let _ = std::fs::write(&st, b""); // records the attempt, so an offline machine is not slowed on every run
@@ -104,7 +111,7 @@ fn download(base: &str, name: &str) -> Res<Vec<u8>> {
     Ok(tgz)
 }
 
-/// Puts the archive's tts-engine binary in place of \`exe\` after checking that it runs and reports \`tag\`.
+/// Puts the archive's tts-engine binary in place of `exe` after checking that it runs and reports `tag`.
 fn install(tgz: &[u8], exe: &Path, tag: &str) -> Res<()> {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
@@ -151,7 +158,7 @@ pub fn before_command() {
     }
 }
 
-/// \`tts-engine update\`: checks now and reports.
+/// `tts-engine update`: checks now and reports.
 pub fn update_cmd() -> Res<()> {
     if option_env!("TTE_SELF_UPDATE").is_none() {
         return Err("this build does not update itself (built from source); reinstall with the install script for updates".into());

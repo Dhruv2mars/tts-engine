@@ -49,8 +49,9 @@ BACKGROUND ENGINE
   TTE_SERVE=0 runs each request in its own process instead.
 
 UPDATES
-  Before each command (at most once a minute) the CLI installs a newer release if one is published,
-  then runs the command with it. TTE_NO_UPDATE=1 turns this off.";
+  Before a command (at most every TTE_UPDATE_MINUTES, default 15) the CLI installs a newer release
+  if one is published, then runs the command with it. tts-engine update checks now;
+  TTE_NO_UPDATE=1 turns this off.";
 
 pub struct Opts {
     text: Vec<String>,

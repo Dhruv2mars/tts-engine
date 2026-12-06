@@ -93,4 +93,9 @@ replacing itself from a published release and finishing the command, on macOS an
 - [x] 0.3.1: no engine attempt when Unix sockets are forbidden, and no wait once the started engine exits; curl-like
   proxy choice + SSL_CERT_FILE trust. Proof: mitmproxy as a re-signing HTTPS proxy with a dead SOCKS ALL_PROXY: 0.2.99
   updated itself to the real 0.3.0 from Hugging Face, fetch streamed; without SSL_CERT_FILE: UnknownIssuer as expected
-- [ ] 0.3.1 reviewed, merged, released; Madhav reinstalls (0.3.0 cannot reach the network there), then update works
+- [x] 0.3.1 reviewed (sol-loop, 3 rounds), merged (trail #111), released; on Madhav's machine: speak 2.0 s wall with no
+  engine wait (was +5 s), proxy reached, but his proxy takes 4-8 s per HTTPS connection, so the 3 s check timed out and
+  each check would add that much to a command
+- [x] 0.3.2: VERSION from HF raw/ (no redirect: one connection), 20 s timeout, checks every TTE_UPDATE_MINUTES (default
+  15) instead of every minute. Proof: a 0.2.99 build updated itself to the published 0.3.1 via raw/
+- [ ] 0.3.2 merged, released; Madhav reinstalls once more (0.3.1's 3 s timeout cannot reach his proxy), then update works there
