@@ -55,3 +55,15 @@ published release, and CI proves every target installs.
   44.1 kHz audio, RTF 1.8 under Docker on M1); Debian amd64 via HF main and the v0.1.0 tag; macOS via GitHub
   Releases; `cargo install --git` from GitHub
 - Not verified: Madhav's own proxy (HF is the host his model downloads already use; GitHub reachability unknown)
+
+**Performance round 2 (6 Dec):** more speed on Madhav's 9-vCPU EPYC (AVX-512) and the M1 without losing quality.
+Done = measured gains on both machines, parity checks unchanged (logits/greedy, codec SNR > 100 dB), README recipes.
+
+- [x] Batched lockstep generation (`--batch`, default 4), shared prompt prefix, continuous refill: M1 story RTF 1.10 -> 0.83
+- [x] Winograd F(4,7) codec convolutions: 1.5x faster decode, 103.6 dB SNR vs PyTorch; weights built during setup (first audio 2.0 -> 1.1 s)
+- [x] AVX-512 + multi-vector AVX2 matvec kernels (shuffle-free bf16/int8): EPYC exact RTF 1.46 -> 1.13; tests pass on both tiers there
+- [x] TTE_HUGEPAGES / TTE_PIN switches; pin bug (threads inherited CPU 0) found on the EPYC, fixed, verified in a Linux container
+- [x] README: new numbers, env switches, recipes
+- Not measured: kit3 on the EPYC (pin fix, x86-64-v3/v4/znver4 builds; znver4 build showed fast-mode generation
+  51 -> 36 ms/frame in the micro-benchmark but no end-to-end gain); Madhav's chat session logged out before it ran
+- Ideas: avx512_bf16 dot products (vdpbf16ps) for generation, bf16 codec GEMMs, CPU-tier builds picked by install.sh

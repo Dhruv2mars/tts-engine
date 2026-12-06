@@ -72,8 +72,19 @@ Each run prints one JSON line, e.g.
 | `--bits 16\|24\|32` | 16 | WAV sample format; 32 = float |
 | `--max-chars N` | 300 | longest chunk of text per generation |
 | `--threads N`, `--codec-threads N` | all, half | the codec's share decodes audio while the rest generates; 0 = take turns |
+| `--batch N` | 4 | long text: up to N chunks generate together, sharing one pass over the weights per frame; 1 = one at a time |
 
 `tts-engine info` prints paths, the CPU kernel in use and the thread count; `tts-engine bench` times a fixed text.
+
+Environment switches, for tuning and comparisons (the defaults are the measured best):
+
+| variable | effect |
+|---|---|
+| `TTE_THREADS=N` | default thread count |
+| `TTE_ISA=avx2|scalar` | force a lower x86 kernel tier (default: AVX-512 if present, else AVX2) |
+| `TTE_WINOGRAD=0` | direct 7-tap codec convolutions instead of Winograd F(4,7) (slower, ~150 MB less memory) |
+| `TTE_HUGEPAGES=1` | copy the generation weights into a 2 MiB-aligned, transparent-huge-page mapping (Linux) |
+| `TTE_PIN=1` | pin each generation and codec thread to its own CPU (Linux) |
 
 Languages (from the model card): Chinese, Cantonese, English, Japanese, Korean, German, French, Spanish, Italian,
 Russian, Portuguese, Dutch, Polish, Arabic, Finnish, Hindi, Indonesian, Malay, Norwegian, Swedish, Thai, Turkish,
@@ -89,7 +100,7 @@ Vietnamese. Quality varies by language; see the model card's evaluation.
 | fast AR | 4-layer transformer, 10 positions per frame, predicts codebooks 1-9 |
 | codec | causal decoder (window-128 transformer, ConvNeXt upsampling, snake-activated conv-transpose blocks), streamed in 8-frame batches with exact state carry-over; 2048 samples per frame at 44.1 kHz |
 
-Code: `src/model.rs` (DualAR), `src/generate.rs` (prompts, sampling), `src/codec.rs` (codec), `src/kernels.rs` (SIMD),
+Code: `src/model.rs` (DualAR), `src/generate.rs` (prompts, sampling, batched generation), `src/codec/` (codec), `src/kernels.rs` (SIMD),
 `src/pool.rs` (threads), `src/store.rs` (model file, converter, torch checkpoint reader), `src/cli.rs`.
 
 ## Quality and performance evidence
@@ -103,7 +114,9 @@ Reference: the official PyTorch implementation (transformers 4.57.3, torch 2.8.0
 | greedy decoding from the same prompt | 149/149 frames identical to PyTorch (60/60 with a cloned-voice prompt) |
 | prompts (plain and cloned-voice) | token-for-token identical to the release processor |
 | x86 AVX2 kernels (static musl build under `qemu-x86_64 -cpu max`) | same logits (max diff 6.6e-4), greedy 149/149 identical, codec 116.5 dB SNR |
-| codec decode of those codes | 116.6 dB SNR vs PyTorch; streaming == one-shot |
+| x86 AVX-512 and AVX2 multi-vector kernels on a 9-vCPU EPYC | unit tests vs f64 reference pass on both tiers |
+| batched generation (`--batch`) | each chunk keeps its own seed-derived RNG and cache; single-chunk output is bit-identical to unbatched |
+| codec decode of those codes | 103.6 dB SNR vs PyTorch with Winograd F(4,7) convolutions (116.6 dB direct, `TTE_WINOGRAD=0`); streaming == one-shot |
 | codec encode (voice cloning) | 1490/1490 codes identical |
 | whisper-small round trip | English (plain, cloned voice, 35 s two-chunk story), French and Hindi transcribe correctly |
 
@@ -115,23 +128,29 @@ Sampling-distribution drift from PyTorch f32 (mean KL, top-50, T = 0.7), to choo
 | ours, fast (int8) | 1.1e-3 | 1.1e-2 |
 | official PyTorch in bf16 (how the model card was evaluated) | 3.4e-3 | 1.0e-2 |
 
-Speed on an Apple M1 (4 performance + 4 efficiency cores), `tts-engine bench` text (8.7 s of English speech), best of two
-runs with other apps using ~2 cores:
+Speed, `tts-engine bench` text (8.7 s of English speech) and a 7-chunk story (46 s of speech, `--max-chars 120`):
 
-| | wall time | real-time factor | peak RSS |
-|---|---|---|---|
-| official PyTorch, CPU f32, 8 threads | 51.1 s for 7.4 s | 6.9 | 4.0 GB |
-| tts-engine exact, 4 threads, codec in turn | 13.5 s | 1.55 | 1.56 GB |
-| tts-engine exact, 4 threads (2 codec) | 11.3 s | 1.29 | 1.52 GB |
-| tts-engine exact, 8 threads (4 codec) | 11.2 s | 1.28 | 1.56 GB |
-| tts-engine fast, 8 threads (4 codec) | 12.4 s | 1.44 | 1.19 GB |
+| machine | run | wall time | real-time factor | first audio | peak RSS |
+|---|---|---|---|---|---|
+| Apple M1 (4P+4E) | official PyTorch, CPU f32, 8 threads | 51.1 s for 7.4 s | 6.9 | | 4.0 GB |
+| Apple M1 | exact, 8 threads (4 codec) | 9.6 s | 1.10 | 1.06 s | 1.71 GB |
+| Apple M1 | story, exact, `--batch 1` | 50.9 s | 1.10 | 1.0 s | 1.75 GB |
+| Apple M1 | story, exact, `--batch 4` (default) | 38.4 s | **0.83** | 1.0 s | 1.81 GB |
+| EPYC, 9 vCPU, AVX-512 | exact, 9 threads (4 codec) | 9.9 s | 1.13 | 1.9 s | 1.76 GB |
+| EPYC | fast, 9 threads (4 codec) | 9.9 s | 1.14 | 1.8 s | 1.75 GB |
+| EPYC | story, exact, `--batch 4`, 3 codec | 49.9 s | 1.08 | 1.9 s | 1.87 GB |
+| EPYC | story, fast, `--batch 1`, 3 codec | 50.5 s | 1.09 | 2.0 s | 1.81 GB |
 
-`fast` halves the weight bytes per frame, but on the M1 the codec, not generation, sets the pace once the two overlap;
-on a quieter run it reached RTF 1.20 at 4 threads. Its gain is largest where generation is the bottleneck.
+On the EPYC the AVX-512 kernels took exact mode from RTF 1.46 to 1.13 (the previous AVX2-only build); `fast` no longer
+wins there, so keep the default `exact`. Generation streams ~1.9 GB of weights per frame and is bandwidth-bound on one
+stream; `--batch` shares each pass over the weights between chunks, after which the codec (compute-bound, ~0.5 s per audio
+second on the M1 with Winograd) sets the pace of long text.
 
-Generation is memory-bandwidth-bound (exact streams ~1.9 GB of weights per 46 ms audio frame; M1 sustains ~52 GB/s);
-the codec is compute-bound (~143 GFLOP per audio second). On a machine with more bandwidth and equal cores (e.g. a
-9-vCPU EPYC) both run faster; `tts-engine bench` measures it, and `--codec-threads` tunes the split.
+Recipes:
+
+- Long text: keep `--batch 4` (default). With few cores, give the codec more: `--codec-threads` about half the threads.
+- Latency-sensitive short text: defaults; streaming (`-o -`) starts playback at first audio (~1-2 s).
+- Linux, quiet machine: try `TTE_HUGEPAGES=1` and `TTE_PIN=1` and keep them only if `tts-engine bench` improves.
 
 ## Licence
 
