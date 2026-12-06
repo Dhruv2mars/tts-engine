@@ -22,7 +22,7 @@ fn key() -> String {
     let built = exe.and_then(|e| e.metadata().ok()).and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     let mut env: Vec<String> = std::env::vars()
-        .filter(|(k, _)| k.starts_with("TTE_") && !matches!(k.as_str(), "TTE_UPDATED" | "TTE_NO_UPDATE" | "TTE_SERVE"))
+        .filter(|(k, _)| k.starts_with("TTE_") && !matches!(k.as_str(), "TTE_UPDATED" | "TTE_NO_UPDATE" | "TTE_UPDATE_MINUTES" | "TTE_SERVE"))
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     env.sort();
@@ -31,7 +31,7 @@ fn key() -> String {
 
 fn idle() -> Duration {
     let m = std::env::var("TTE_IDLE_MINUTES").ok().and_then(|v| v.parse::<f64>().ok()).filter(|m| *m >= 0.0).unwrap_or(15.0);
-    Duration::from_secs_f64(m * 60.0)
+    Duration::try_from_secs_f64(m * 60.0).unwrap_or(Duration::MAX)
 }
 
 // ------------------------------------------------------------------ caller side

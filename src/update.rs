@@ -14,7 +14,7 @@ const GH: &str = "https://github.com/Dhruv2mars/tts-engine/releases";
 /// How often to check: a check costs one HTTPS request, which can take seconds through a sandbox proxy.
 fn interval() -> Duration {
     let m = std::env::var("TTE_UPDATE_MINUTES").ok().and_then(|v| v.parse::<f64>().ok()).filter(|m| *m >= 0.0).unwrap_or(15.0);
-    Duration::from_secs_f64(m * 60.0)
+    Duration::try_from_secs_f64(m * 60.0).unwrap_or(Duration::from_secs(15 * 60))
 }
 
 /// Whether this binary updates itself (release build, not turned off, not just updated).
@@ -47,8 +47,9 @@ fn get(url: &str, timeout: Duration) -> Res<Vec<u8>> {
 
 /// The newest published release: (tag, URLs of directories holding its files, to try in order).
 fn latest() -> Res<(String, Vec<String>)> {
-    // generous: a sandbox proxy was measured at 4-8 s per HTTPS connection
-    let quick = Duration::from_secs(20);
+    // generous (a sandbox proxy was measured at 4-8 s per HTTPS connection), but 20 s in all
+    let quick = Duration::from_secs(14);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let tag = |b: Vec<u8>| String::from_utf8_lossy(&b).trim().to_string();
     if let Ok(base) = std::env::var("TTE_UPDATE_URL") {
         let base = base.trim_end_matches('/').to_string();
@@ -57,7 +58,7 @@ fn latest() -> Res<(String, Vec<String>)> {
     // raw/ serves the small file directly (resolve/ redirects: a second round trip through the proxy)
     let t = match get(&format!("{HF_RAW}/main/VERSION"), quick) {
         Ok(b) => tag(b),
-        Err(e) => tag(get(&format!("{GH}/latest/download/VERSION"), quick).map_err(|g| format!("{e}; {g}"))?),
+        Err(e) => tag(get(&format!("{GH}/latest/download/VERSION"), deadline.saturating_duration_since(std::time::Instant::now()).max(Duration::from_secs(1))).map_err(|g| format!("{e}; {g}"))?),
     };
     let bases = vec![format!("{HF}/{t}"), format!("{GH}/download/{t}")];
     Ok((t, bases))
