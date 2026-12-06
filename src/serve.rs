@@ -42,9 +42,10 @@ pub fn speak(args: &[String]) -> Option<Res<()>> {
     if std::env::var("TTE_SERVE").is_ok_and(|v| v == "0") || !crate::fetch::model_dir().join("model.tte").exists() {
         return None;
     }
+    let started = std::time::SystemTime::now();
     for _ in 0..3 {
         let conn = connect().or_else(|| { start(); wait_connect() })?;
-        match request(conn, "speak", args) {
+        match request(conn, "speak", args, started) {
             Some(Reply::Done(r)) => return Some(r),
             Some(Reply::Restart) => continue, // an engine of another build or settings has just exited
             None => continue,                 // it exited before taking the request (idle timeout)
@@ -55,7 +56,7 @@ pub fn speak(args: &[String]) -> Option<Res<()>> {
 
 /// Stops the background engine; true when one was running.
 pub fn stop() -> bool {
-    connect().is_some_and(|c| matches!(request(c, "stop", &[]), Some(Reply::Done(_))))
+    connect().is_some_and(|c| matches!(request(c, "stop", &[], std::time::SystemTime::now()), Some(Reply::Done(_))))
 }
 
 /// Connects to the engine, if one runs as this user.
@@ -110,9 +111,11 @@ enum Reply {
 
 /// Sends a request with this process's stdin, stdout, stderr and working directory. None when the engine
 /// closed the connection before accepting it (nothing ran, so the caller may retry).
-fn request(conn: UnixStream, cmd: &str, args: &[String]) -> Option<Reply> {
+fn request(conn: UnixStream, cmd: &str, args: &[String], started: std::time::SystemTime) -> Option<Reply> {
     let umask = unsafe { let m = libc::umask(0o022); libc::umask(m); m };
-    let body = serde_json::json!({"key": key(), "cmd": cmd, "args": args, "umask": umask}).to_string();
+    // when the caller started, so reported times include starting the engine and waiting for it
+    let started = started.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+    let body = serde_json::json!({"key": key(), "cmd": cmd, "args": args, "umask": umask, "started": started}).to_string();
     let cwd = std::fs::File::open(".").ok()?;
     let fds = [0, 1, 2, cwd.as_raw_fd()];
     send_fds(&conn, &(body.len() as u32).to_le_bytes(), &fds).ok()?;
@@ -244,10 +247,12 @@ fn handle(conn: UnixStream, key: &str, store: &Store, warm: &crate::cli::Warm) -
     }
     let args: Vec<String> = req["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     let umask = req["umask"].as_u64().unwrap_or(0o022) as libc::mode_t & 0o777;
+    let waited = req["started"].as_f64().and_then(|s| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|n| n.as_secs_f64() - s));
+    let t_start = waited.filter(|w| (0.0..3600.0).contains(w)).and_then(|w| Instant::now().checked_sub(Duration::from_secs_f64(w))).unwrap_or_else(Instant::now);
     reply("accepted\n");
     *CALLER.lock().unwrap() = conn.try_clone().ok();
     let old = unsafe { libc::umask(umask) };
-    let r = with_caller_io(&fds, || crate::cli::speak_with(&args, Some((store, warm))));
+    let r = with_caller_io(&fds, || crate::cli::speak_with(&args, Some((store, warm, t_start))));
     unsafe { libc::umask(old) };
     *CALLER.lock().unwrap() = None;
     let line = match r {

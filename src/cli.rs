@@ -281,8 +281,9 @@ fn cold<T>(o: &Opts, f: impl FnOnce(&Store, &Warm, Instant) -> Res<T>) -> Res<T>
     f(&store, &warm, t_start)
 }
 
-/// `speak`, in this process or (with `engine`) in the background engine with its loaded model.
-pub fn speak_with(args: &[String], engine: Option<(&Store, &Warm)>) -> Res<()> {
+/// `speak`, in this process or (with `engine`) in the background engine with its loaded model and the time
+/// its caller started.
+pub fn speak_with(args: &[String], engine: Option<(&Store, &Warm, Instant)>) -> Res<()> {
     let o = parse(args)?;
     let mut text = o.text.join(" ");
     if let Some(t) = &o.text_flag {
@@ -296,7 +297,7 @@ pub fn speak_with(args: &[String], engine: Option<(&Store, &Warm)>) -> Res<()> {
     }
     if text.trim().is_empty() { return Err("the text is empty".into()); }
     match engine {
-        Some((store, warm)) => run_speak(&o, &text, None, store, warm, Instant::now()),
+        Some((store, warm, t)) => run_speak(&o, &text, None, store, warm, t),
         None => cold(&o, |store, warm, t| run_speak(&o, &text, None, store, warm, t)),
     }
     .map(|_| ())
