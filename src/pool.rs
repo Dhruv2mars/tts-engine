@@ -39,14 +39,19 @@ const SPIN: u32 = 1 << 14;
 const YIELD: u32 = 1 << 12;
 
 /// Pins the calling thread to the `i`-th CPU this process may run on (Linux; no-op elsewhere).
+/// The allowed set is read once, before any pinning: a pinned thread's own mask (which threads it
+/// spawns inherit) is a single CPU, so reading it per thread would put every thread on one core.
 fn pin(i: Option<usize>) {
     #[cfg(target_os = "linux")]
     if let Some(i) = i {
-        unsafe {
+        static CPUS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+        let cpus = CPUS.get_or_init(|| unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 { return; }
-            let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect();
-            if cpus.is_empty() { return; }
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 { return Vec::new(); }
+            (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect()
+        });
+        if cpus.is_empty() { return; }
+        unsafe {
             let mut one: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(cpus[i % cpus.len()], &mut one);
             libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &one);
