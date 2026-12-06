@@ -138,7 +138,7 @@ Speed, `tts-engine bench` text (8.7 s of English speech) and a 7-chunk story (46
 | Apple M1 | story, exact, `--batch 4` (default) | 38.4 s | **0.83** | 1.0 s | 1.81 GB |
 | EPYC, 9 vCPU, AVX-512 | exact, 9 threads (4 codec) | 9.9 s | 1.13 | 1.9 s | 1.76 GB |
 | EPYC | fast, 9 threads (4 codec) | 9.9 s | 1.14 | 1.8 s | 1.75 GB |
-| EPYC | story, exact, `--batch 4` (default), 4 codec | 45.7 s | **0.99** | 1.8 s | 1.85 GB |
+| EPYC | story, exact, defaults (`--batch 4`, 4 codec), two runs | 45.7 s / 48.5 s | **0.99 / 1.05** | 1.7-1.8 s | 1.85 GB |
 | EPYC | story, fast, `--batch 1`, 3 codec | 50.5 s | 1.09 | 2.0 s | 1.81 GB |
 
 On the EPYC the AVX-512 kernels took exact mode from RTF 1.46 to 1.13 (the previous AVX2-only build); `fast` no longer
@@ -148,14 +148,16 @@ second on the M1 with Winograd) sets the pace of long text.
 
 Measured on the EPYC and left out of the defaults: CPU-specific builds (`-C target-cpu=x86-64-v3`, `x86-64-v4`,
 `znver4`) land within run-to-run noise of the generic build (story RTF 0.97-1.05), so one generic x86_64 binary
-ships. `TTE_HUGEPAGES=1 TTE_PIN=1` sped the short text up (RTF 1.15 -> 1.10) but `TTE_PIN=1` slowed the long story
+ships. `TTE_HUGEPAGES=1 TTE_PIN=1` sped the short text up (RTF 1.15 -> 1.10 in that run; an earlier run of the same defaults
+measured 1.13, the table above) but `TTE_PIN=1` slowed the long story
 (0.99 -> 1.12), so both stay opt-in.
 
 Recipes:
 
 - Long text: keep `--batch 4` (default). With few cores, give the codec more: `--codec-threads` about half the threads.
 - Latency-sensitive short text: defaults; streaming (`-o -`) starts playback at first audio (~1-2 s).
-- Linux, quiet machine: try `TTE_HUGEPAGES=1` and `TTE_PIN=1` and keep them only if `tts-engine bench` improves.
+- Linux, quiet machine: try `TTE_HUGEPAGES=1` and `TTE_PIN=1` and keep them only if they help on text like yours
+  (time a representative `speak`, not just `bench`: pinning helped short text and slowed long text on the EPYC).
 
 ## Licence
 
