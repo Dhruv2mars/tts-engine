@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 fn sock_path() -> PathBuf {
@@ -58,8 +58,26 @@ pub fn stop() -> bool {
     connect().is_some_and(|c| matches!(request(c, "stop", &[]), Some(Reply::Done(_))))
 }
 
+/// Connects to the engine, if one runs as this user.
 fn connect() -> Option<UnixStream> {
-    UnixStream::connect(sock_path()).ok()
+    UnixStream::connect(sock_path()).ok().filter(same_user)
+}
+
+/// Whether the other end of `c` runs as this process's user.
+fn same_user(c: &UnixStream) -> bool {
+    let fd = c.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let uid = unsafe {
+        let mut cr: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        (libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cr as *mut _ as *mut _, &mut len) == 0).then_some(cr.uid)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let uid = unsafe {
+        let (mut uid, mut gid) = (0, 0);
+        (libc::getpeereid(fd, &mut uid, &mut gid) == 0).then_some(uid)
+    };
+    uid == Some(unsafe { libc::getuid() })
 }
 
 fn wait_connect() -> Option<UnixStream> {
@@ -93,7 +111,8 @@ enum Reply {
 /// Sends a request with this process's stdin, stdout, stderr and working directory. None when the engine
 /// closed the connection before accepting it (nothing ran, so the caller may retry).
 fn request(conn: UnixStream, cmd: &str, args: &[String]) -> Option<Reply> {
-    let body = serde_json::json!({"key": key(), "cmd": cmd, "args": args}).to_string();
+    let umask = unsafe { let m = libc::umask(0o022); libc::umask(m); m };
+    let body = serde_json::json!({"key": key(), "cmd": cmd, "args": args, "umask": umask}).to_string();
     let cwd = std::fs::File::open(".").ok()?;
     let fds = [0, 1, 2, cwd.as_raw_fd()];
     send_fds(&conn, &(body.len() as u32).to_le_bytes(), &fds).ok()?;
@@ -121,19 +140,40 @@ fn request(conn: UnixStream, cmd: &str, args: &[String]) -> Option<Reply> {
 
 // ------------------------------------------------------------------ engine side
 
-static CALLER: AtomicI32 = AtomicI32::new(-1);
+/// The connection of the request being served, watched by `watch_caller`.
+static CALLER: Mutex<Option<UnixStream>> = Mutex::new(None);
 
-/// True when the caller of the request being served has gone away (its connection closed).
-pub fn caller_gone() -> bool {
-    let fd = CALLER.load(Relaxed);
-    if fd < 0 { return false; }
-    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // the caller sends nothing after its request, so readable means closed
-    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents != 0 }
+/// Exits the engine when the caller of the running request goes away (Ctrl-C, killed), wherever the request
+/// is (generating, or blocked reading the caller's stdin or writing its stdout). The next `speak` starts a
+/// fresh engine.
+fn watch_caller() {
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let g = CALLER.lock().unwrap();
+        let Some(c) = g.as_ref() else { continue };
+        let mut p = libc::pollfd { fd: c.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // the caller sends nothing after its request, so readable means closed
+        if unsafe { libc::poll(&mut p, 1, 0) } > 0 {
+            let _ = std::fs::remove_file(sock_path());
+            unsafe { libc::_exit(1) };
+        }
+    }
+}
+
+/// Closes the descriptors above stderr that the process inherited (e.g. a pipe the first caller's parent waits
+/// on), so the engine does not hold them open for as long as it runs.
+fn close_inherited() {
+    let fds: Vec<RawFd> = std::fs::read_dir("/dev/fd").map(|d| d.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()).unwrap_or_default();
+    for fd in fds.into_iter().filter(|&fd| fd > 2) {
+        unsafe { libc::close(fd) };
+    }
 }
 
 pub fn serve() -> Res<()> {
-    let home = crate::fetch::home();
+    close_inherited();
+    // a fixed absolute home: requests change into their caller's directory
+    let home = std::path::absolute(crate::fetch::home()).map_err(|e| e.to_string())?;
+    std::env::set_var("TTS_ENGINE_HOME", &home);
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join("serve.lock")).map_err(|e| e.to_string())?;
     // one engine per home: wait briefly for an exiting one to let go, but leave a live one alone
@@ -144,7 +184,10 @@ pub fn serve() -> Res<()> {
     }
     let path = sock_path();
     let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let old = unsafe { libc::umask(0o177) }; // socket only for this user
+    let listener = UnixListener::bind(&path);
+    unsafe { libc::umask(old) };
+    let listener = listener.map_err(|e| format!("{}: {e}", path.display()))?;
     let r = serve_on(&listener);
     let _ = std::fs::remove_file(&path);
     if let Err(e) = &r { eprintln!("tts-engine serve: {e}"); }
@@ -162,6 +205,7 @@ fn serve_on(listener: &UnixListener) -> Res<()> {
     let store: &'static Store = Box::leak(Box::new(store)); // freed when the process exits
     let warm = crate::cli::Warm::load(store)?;
     eprintln!("tts-engine serve: {} ready in {:.2}s", env!("CARGO_PKG_VERSION"), t.elapsed().as_secs_f64());
+    std::thread::spawn(watch_caller);
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let idle = idle();
     let mut last = Instant::now();
@@ -183,6 +227,7 @@ fn serve_on(listener: &UnixListener) -> Res<()> {
 
 /// Serves one connection; true when the engine should exit.
 fn handle(conn: UnixStream, key: &str, store: &Store, warm: &crate::cli::Warm) -> bool {
+    if !same_user(&conn) { return false; }
     let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
     let Some((req, fds)) = read_request(&conn) else { return false };
     let _ = conn.set_read_timeout(None);
@@ -198,13 +243,13 @@ fn handle(conn: UnixStream, key: &str, store: &Store, warm: &crate::cli::Warm) -
         return false;
     }
     let args: Vec<String> = req["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    let umask = req["umask"].as_u64().unwrap_or(0o022) as libc::mode_t & 0o777;
     reply("accepted\n");
-    let r = with_caller_io(&fds, || {
-        CALLER.store(conn.as_raw_fd(), Relaxed);
-        let r = crate::cli::speak_with(&args, Some((store, warm)));
-        CALLER.store(-1, Relaxed);
-        r
-    });
+    *CALLER.lock().unwrap() = conn.try_clone().ok();
+    let old = unsafe { libc::umask(umask) };
+    let r = with_caller_io(&fds, || crate::cli::speak_with(&args, Some((store, warm))));
+    unsafe { libc::umask(old) };
+    *CALLER.lock().unwrap() = None;
     let line = match r {
         Ok(()) => "{\"ok\":true}".to_string(),
         Err(e) => serde_json::json!({"error": e}).to_string(),

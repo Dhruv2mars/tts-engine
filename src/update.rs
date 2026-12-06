@@ -42,22 +42,20 @@ fn get(url: &str, timeout: Duration) -> Res<Vec<u8>> {
     resp.into_body().with_config().limit(256 << 20).read_to_vec().map_err(|e| format!("{url}: {e}"))
 }
 
-/// The newest published release: (tag, URL of the directory holding its files).
-fn latest() -> Res<(String, String)> {
+/// The newest published release: (tag, URLs of directories holding its files, to try in order).
+fn latest() -> Res<(String, Vec<String>)> {
     let quick = Duration::from_secs(3);
     let tag = |b: Vec<u8>| String::from_utf8_lossy(&b).trim().to_string();
     if let Ok(base) = std::env::var("TTE_UPDATE_URL") {
         let base = base.trim_end_matches('/').to_string();
-        return Ok((tag(get(&format!("{base}/VERSION"), quick)?), base));
+        return Ok((tag(get(&format!("{base}/VERSION"), quick)?), vec![base]));
     }
-    match get(&format!("{HF}/main/VERSION"), quick) {
-        Ok(b) => { let t = tag(b); let base = format!("{HF}/{t}"); Ok((t, base)) }
-        Err(e) => {
-            let t = tag(get(&format!("{GH}/latest/download/VERSION"), quick).map_err(|g| format!("{e}; {g}"))?);
-            let base = format!("{GH}/download/{t}");
-            Ok((t, base))
-        }
-    }
+    let t = match get(&format!("{HF}/main/VERSION"), quick) {
+        Ok(b) => tag(b),
+        Err(e) => tag(get(&format!("{GH}/latest/download/VERSION"), quick).map_err(|g| format!("{e}; {g}"))?),
+    };
+    let bases = vec![format!("{HF}/{t}"), format!("{GH}/download/{t}")];
+    Ok((t, bases))
 }
 
 fn stamp() -> PathBuf {
@@ -73,12 +71,21 @@ pub fn check(force: bool) -> Res<Option<(String, PathBuf)>> {
     }
     if let Some(d) = st.parent() { let _ = std::fs::create_dir_all(d); }
     let _ = std::fs::write(&st, b""); // records the attempt, so an offline machine is not slowed on every run
-    let (tag, base) = latest()?;
+    let (tag, bases) = latest()?;
     let (new, cur) = (parse_version(&tag).ok_or_else(|| format!("bad published version {tag:?}"))?, parse_version(env!("CARGO_PKG_VERSION")).unwrap());
     if new <= cur {
         return Ok(None);
     }
     let name = archive().ok_or("no prebuilt binary for this platform")?;
+    let mut errs = Vec::new();
+    let tgz = bases.iter().find_map(|base| download(base, &name).map_err(|e| errs.push(e)).ok()).ok_or_else(|| errs.join("; "))?;
+    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
+    install(&tgz, &exe, &tag)?;
+    Ok(Some((tag, exe)))
+}
+
+/// Downloads `name` from `base` and checks it against the SHA256SUMS there.
+fn download(base: &str, name: &str) -> Res<Vec<u8>> {
     let sums = String::from_utf8_lossy(&get(&format!("{base}/SHA256SUMS"), Duration::from_secs(20))?).into_owned();
     let want = sums.lines().find_map(|l| {
         let (h, f) = l.split_once(char::is_whitespace)?;
@@ -88,9 +95,7 @@ pub fn check(force: bool) -> Res<Option<(String, PathBuf)>> {
     if format!("{:x}", Sha256::digest(&tgz)) != want {
         return Err(format!("{base}/{name}: SHA-256 mismatch"));
     }
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
-    install(&tgz, &exe, &tag)?;
-    Ok(Some((tag, exe)))
+    Ok(tgz)
 }
 
 /// Puts the archive's tts-engine binary in place of \`exe\` after checking that it runs and reports \`tag\`.
@@ -114,7 +119,7 @@ fn install(tgz: &[u8], exe: &Path, tag: &str) -> Res<()> {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
         let out = std::process::Command::new(&tmp).arg("--version").env("TTE_NO_UPDATE", "1").output().map_err(|e| format!("new binary does not run: {e}"))?;
         let v = String::from_utf8_lossy(&out.stdout);
-        if parse_version(v.trim().trim_start_matches("tts-engine ")) != parse_version(tag) {
+        if !out.status.success() || parse_version(v.trim().trim_start_matches("tts-engine ")) != parse_version(tag) {
             return Err(format!("new binary reports {:?}, expected {tag}", v.trim()));
         }
         std::fs::rename(&tmp, exe).map_err(|e| format!("{}: {e}", exe.display()))

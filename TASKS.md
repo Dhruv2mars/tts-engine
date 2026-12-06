@@ -82,4 +82,7 @@ replacing itself from a published release and finishing the command, on macOS an
 - [x] Proof: macOS: daemon audio bit-identical to in-process (same seed), stdin, stdout stream, errors, concurrency,
   cancel, stop, idle exit; 0.2.99 -> 0.3.0 update from a local release server, bad checksum and offline leave the
   binary alone. Linux (debian:12 container, aarch64): same daemon checks, update + engine restart
+- [x] Sol r1 fixes: engine exits when its caller goes away (even blocked on the caller's stdin), same-user peer check
+  + 0600 socket, caller's umask, inherited descriptors closed, absolute home, GitHub fallback for the release files,
+  version probe must exit 0, one store/codec/tokenizer path in run_speak
 - [ ] Trail reviewed (sol-loop) and merged; v0.3.0 released; Madhav reinstalls once with the one-liner (0.2.0 has no updater)
