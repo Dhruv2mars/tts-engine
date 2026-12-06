@@ -81,14 +81,17 @@ keeps the model mapped and the codec and tokenizer ready, so later requests skip
 without a request, which frees all its memory (`TTE_IDLE_MINUTES` changes that; `tts-engine stop` exits it now).
 Requests run one at a time. Each one gets the caller's stdin, stdout, stderr and working directory, so output,
 streaming, progress and exit codes are the same as a plain run. A new version or different `TTE_*` settings start a
-fresh engine. `TTE_SERVE=0` runs each request in its own process, which frees its memory as soon as it ends.
+fresh engine. `TTE_SERVE=0` runs each request in its own process, which frees its memory as soon as it ends. Where
+a sandbox forbids Unix sockets or ends background processes after each command, `speak` runs in its own process
+automatically.
 
 **Updates.** Installed binaries update themselves. Before `speak`, `voice`, `fetch`, `info` or `bench` runs (at most
 once a minute), the CLI reads the published version from Hugging Face (GitHub Releases as a fallback). When a newer
 version exists, it downloads that release's binary for this machine, checks its SHA-256 against the release's
 `SHA256SUMS` and that it runs, puts it in place, and runs the same command with it. Offline or failed checks never
 stop a command. `TTE_NO_UPDATE=1` turns this off, and `tts-engine update` checks now. Builds from source do not update
-themselves.
+themselves. Downloads (`fetch` and updates) use proxies like curl: `https_proxy`, then `all_proxy` (SOCKS proxies
+are skipped), and trust the CA file in `SSL_CERT_FILE` on top of the system bundle, for proxies that re-sign TLS.
 
 Environment switches, for tuning and comparisons (the defaults are the measured best):
 

@@ -31,6 +31,36 @@ pub fn model_dir() -> PathBuf {
     home().join("audio8-realistic-air")
 }
 
+/// An HTTP agent set up like curl: the scheme's proxy variable first (https_proxy, then all_proxy; SOCKS
+/// proxies are skipped), NO_PROXY honoured, and the CA file in SSL_CERT_FILE trusted on top of the system bundle
+/// (sandboxes whose proxy re-signs TLS put their CA there).
+pub fn agent() -> ureq::Agent {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let env = |k: &str| std::env::var(k).ok().or_else(|| std::env::var(k.to_uppercase()).ok()).filter(|v| !v.trim().is_empty());
+    let mut cfg = ureq::Agent::config_builder().proxy(None);
+    let proxy = ["https_proxy", "all_proxy"].iter().filter_map(|k| env(k)).find(|p| !p.to_ascii_lowercase().starts_with("socks"));
+    if let Some(p) = proxy.and_then(|p| ureq::Proxy::new(&p).ok()) {
+        if !env("no_proxy").is_some_and(|n| no_proxy_all(&n)) {
+            cfg = cfg.proxy(Some(p));
+        }
+    }
+    if let Some(f) = env("ssl_cert_file") {
+        let mut pem = std::fs::read(&f).unwrap_or_default();
+        pem.extend(std::fs::read("/etc/ssl/certs/ca-certificates.crt").unwrap_or_default());
+        let certs: Vec<_> = ureq::tls::parse_pem(&pem).filter_map(|i| match i { Ok(ureq::tls::PemItem::Certificate(c)) => Some(c), _ => None }).collect();
+        if !certs.is_empty() {
+            cfg = cfg.tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::new_with_certs(&certs)).build());
+        }
+    }
+    cfg.build().new_agent()
+}
+
+/// Whether NO_PROXY exempts our hosts (huggingface.co, github.com and their CDNs): only "*" does in practice.
+fn no_proxy_all(list: &str) -> bool {
+    list.split(',').any(|e| e.trim() == "*")
+}
+
 fn sha256_file(p: &Path) -> Res<String> {
     let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
@@ -53,10 +83,8 @@ fn download(name: &str, sha: Option<&str>, dir: &Path, quiet: bool) -> Res<PathB
     }
     let part = dir.join(format!("{name}.part"));
     let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let url = format!("https://huggingface.co/{REPO}/resolve/{REVISION}/{name}");
-    let mut req = ureq::get(&url).header("User-Agent", "tts-engine");
+    let mut req = agent().get(&url).header("User-Agent", "tts-engine");
     if have > 0 {
         req = req.header("Range", &format!("bytes={have}-"));
     }

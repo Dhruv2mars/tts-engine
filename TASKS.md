@@ -85,4 +85,12 @@ replacing itself from a published release and finishing the command, on macOS an
 - [x] Sol r1 fixes: engine exits when its caller goes away (even blocked on the caller's stdin), same-user peer check
   + 0600 socket, caller's umask, inherited descriptors closed, absolute home, GitHub fallback for the release files,
   version probe must exit 0, one store/codec/tokenizer path in run_speak
-- [ ] Trail reviewed (sol-loop) and merged; v0.3.0 released; Madhav reinstalls once with the one-liner (0.2.0 has no updater)
+- [x] Trail #109 reviewed (sol-loop, 5 rounds, GPT-6.2 Sol: blockers/shoulds fixed, one nit declined), merged; v0.3.0 released
+- [x] Madhav on 0.3.0 found two sandbox limits: (a) his agent's sandbox forbids AF_UNIX sockets and ends background
+  processes after each command, so the engine cannot persist there (each call already frees its memory); 0.3.0 then
+  waited 5 s for the engine on every call; (b) ureq took ALL_PROXY (socks5h) and webpki roots, but the sandbox proxy
+  is HTTPS_PROXY and re-signs TLS with the CA in SSL_CERT_FILE, so update (and fetch) failed
+- [x] 0.3.1: no engine attempt when Unix sockets are forbidden, and no wait once the started engine exits; curl-like
+  proxy choice + SSL_CERT_FILE trust. Proof: mitmproxy as a re-signing HTTPS proxy with a dead SOCKS ALL_PROXY: 0.2.99
+  updated itself to the real 0.3.0 from Hugging Face, fetch streamed; without SSL_CERT_FILE: UnknownIssuer as expected
+- [ ] 0.3.1 reviewed, merged, released; Madhav reinstalls (0.3.0 cannot reach the network there), then update works

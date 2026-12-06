@@ -35,9 +35,7 @@ fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn get(url: &str, timeout: Duration) -> Res<Vec<u8>> {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let resp = ureq::get(url).header("User-Agent", "tts-engine").config().timeout_global(Some(timeout)).build()
+    let resp = crate::fetch::agent().get(url).header("User-Agent", "tts-engine").config().timeout_global(Some(timeout)).build()
         .call().map_err(|e| format!("{url}: {e}"))?;
     resp.into_body().with_config().limit(256 << 20).read_to_vec().map_err(|e| format!("{url}: {e}"))
 }

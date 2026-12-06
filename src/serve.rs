@@ -44,7 +44,12 @@ pub fn speak(args: &[String]) -> Option<Res<()>> {
     }
     let started = std::time::SystemTime::now();
     for _ in 0..3 {
-        let conn = connect().or_else(|| { start(); wait_connect() })?;
+        let conn = match UnixStream::connect(sock_path()) {
+            Ok(c) => Some(c).filter(same_user)?,
+            // sandboxes that forbid Unix sockets: no engine possible, run here at once
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(_) => wait_connect(start()?)?,
+        };
         match request(conn, "speak", args, started) {
             Some(Reply::Done(r)) => return Some(r),
             Some(Reply::Restart) => continue, // an engine of another build or settings has just exited
@@ -81,18 +86,21 @@ fn same_user(c: &UnixStream) -> bool {
     uid == Some(unsafe { libc::getuid() })
 }
 
-fn wait_connect() -> Option<UnixStream> {
+/// Waits for the engine `child` (or one another caller started) to listen. Gives up as soon as `child` exits
+/// without one listening, e.g. where a sandbox forbids the socket.
+fn wait_connect(mut child: std::process::Child) -> Option<UnixStream> {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(5) {
         if let Some(c) = connect() { return Some(c); }
-        std::thread::sleep(Duration::from_millis(10));
+        if !matches!(child.try_wait(), Ok(None)) { return connect(); }
+        std::thread::sleep(Duration::from_millis(5));
     }
     None
 }
 
-fn start() {
+fn start() -> Option<std::process::Child> {
     use std::os::unix::process::CommandExt;
-    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = std::env::current_exe().ok()?;
     let home = crate::fetch::home();
     let log = std::fs::create_dir_all(&home).ok()
         .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(home.join("serve.log")).ok());
@@ -101,7 +109,7 @@ fn start() {
     if let Some(f) = log { cmd.stderr(f); } else { cmd.stderr(std::process::Stdio::null()); }
     // its own session: no controlling terminal, so the caller's Ctrl-C or hangup does not reach it
     unsafe { cmd.pre_exec(|| { libc::setsid(); Ok(()) }); }
-    let _ = cmd.spawn();
+    cmd.spawn().ok()
 }
 
 enum Reply {

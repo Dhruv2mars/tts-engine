@@ -1,6 +1,6 @@
 [package]
 name = "tts-engine"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Fast, memory-lean CPU text-to-speech CLI for Audio8-TTS-Realistic-Air"
 license = "Apache-2.0"
