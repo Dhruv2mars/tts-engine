@@ -64,6 +64,7 @@ Done = measured gains on both machines, parity checks unchanged (logits/greedy, 
 - [x] AVX-512 + multi-vector AVX2 matvec kernels (shuffle-free bf16/int8): EPYC exact RTF 1.46 -> 1.13; tests pass on both tiers there
 - [x] TTE_HUGEPAGES / TTE_PIN switches; pin bug (threads inherited CPU 0) found on the EPYC, fixed, verified in a Linux container
 - [x] README: new numbers, env switches, recipes
-- Not measured: kit3 on the EPYC (pin fix, x86-64-v3/v4/znver4 builds; znver4 build showed fast-mode generation
-  51 -> 36 ms/frame in the micro-benchmark but no end-to-end gain); Madhav's chat session logged out before it ran
+- [x] Kit3 on the EPYC (pin fix, x86-64-v3/v4/znver4 builds): pinning works (no more one-core collapse); CPU builds
+  within noise of generic (story RTF 0.97-1.05), so one generic binary; defaults give story RTF 0.99, short 1.15
+- [x] Release v0.2.0 (GitHub Release + Hugging Face), installed on the EPYC with the one-liner
 - Ideas: avx512_bf16 dot products (vdpbf16ps) for generation, bf16 codec GEMMs, CPU-tier builds picked by install.sh
