@@ -53,7 +53,12 @@ pub fn agent() -> ureq::Agent {
 
 /// Non-empty values of an environment variable, lower-case name first.
 fn env_values(name: &str) -> impl Iterator<Item = String> {
-    [name.to_string(), name.to_uppercase()].into_iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.trim().is_empty())
+    values_in(&|k| std::env::var(k).ok(), name)
+}
+
+/// Non-empty values of a variable read through `var`, lower-case name first.
+fn values_in(var: &dyn Fn(&str) -> Option<String>, name: &str) -> std::vec::IntoIter<String> {
+    [name.to_string(), name.to_uppercase()].iter().filter_map(|k| var(k)).filter(|v| !v.trim().is_empty()).collect::<Vec<_>>().into_iter()
 }
 
 /// Whether a proxy URL's explicit port, if any, is a valid port number.
@@ -66,15 +71,20 @@ fn port_ok(url: &str) -> bool {
 }
 
 fn env_proxy() -> Option<ureq::Proxy> {
+    proxy_from(&|k| std::env::var(k).ok())
+}
+
+/// The proxy, with its NO_PROXY list, that the variables read through `var` select.
+fn proxy_from(var: &dyn Fn(&str) -> Option<String>) -> Option<ureq::Proxy> {
     use ureq::ProxyProtocol::{Http, Https};
     // like curl: the first non-empty list; "example.com" covers the domain and its subdomains
-    let bypass: Vec<String> = env_values("no_proxy").next().unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty())
+    let bypass: Vec<String> = values_in(var, "no_proxy").next().unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty())
         .flat_map(|e| match e.trim_start_matches('*').trim_start_matches('.') {
             "" => vec![e.to_string()], // "*"
             d => vec![d.to_string(), format!(".{d}")],
         })
         .collect();
-    env_values("https_proxy").chain(env_values("all_proxy")).find_map(|p| {
+    values_in(var, "https_proxy").chain(values_in(var, "all_proxy")).find_map(|p| {
         if !port_ok(&p) { return None; }
         let px = ureq::Proxy::new(&p).ok().filter(|px| matches!(px.protocol(), Http | Https))?;
         let mut b = ureq::Proxy::builder(px.protocol()).host(px.host()).port(px.port());
@@ -157,6 +167,47 @@ mod tests {
         assert!(!super::port_ok("http://127.0.0.1:65536"));
         assert!(!super::port_ok("http://user:pw@[::1]:0"));
         assert!(!super::port_ok("http://proxy.example:65536?tag=@foo"));
+    }
+
+    /// Where a request to `url` goes under `env`: the proxy's "host:port", or None for a direct connection.
+    fn route(env: &[(&str, &str)], url: &str) -> Option<String> {
+        let px = super::proxy_from(&|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))?;
+        let uri: ureq::http::Uri = url.parse().unwrap();
+        (!px.is_no_proxy(&uri)).then(|| format!("{}:{}", px.host(), px.port()))
+    }
+
+    /// Proxy selection and NO_PROXY bypass, matched against curl (cases from the Sol reviews of 0.3.1).
+    #[test]
+    fn proxy_routes() {
+        const P: &str = "http://proxy.example:3128";
+        const VIA_P: Option<&str> = Some("proxy.example:3128");
+        const VIA_ALL: Option<&str> = Some("all.example:8080");
+        let cases: &[(&[(&str, &str)], &str, Option<&str>)] = &[
+            (&[], "https://example.com/", None),
+            (&[("https_proxy", P)], "https://example.com/", VIA_P),
+            // per-host NO_PROXY entries
+            (&[("https_proxy", P), ("NO_PROXY", "127.0.0.1")], "https://127.0.0.1:8000/", None),
+            (&[("https_proxy", P), ("NO_PROXY", "127.0.0.1")], "https://example.com/", VIA_P),
+            // "example.com" covers its subdomains; ".example.com" covers the apex too
+            (&[("https_proxy", P), ("NO_PROXY", "example.com")], "https://cdn.example.com/", None),
+            (&[("https_proxy", P), ("NO_PROXY", "example.com")], "https://notexample.com/", VIA_P),
+            (&[("https_proxy", P), ("no_proxy", ".example.com")], "https://example.com/", None),
+            (&[("https_proxy", P), ("no_proxy", ".example.com")], "https://cdn.example.com/", None),
+            // the first non-empty list wins: no_proxy=localhost hides NO_PROXY=*
+            (&[("https_proxy", P), ("no_proxy", "localhost"), ("NO_PROXY", "*")], "https://example.com/", VIA_P),
+            (&[("https_proxy", P), ("NO_PROXY", "*")], "https://example.com/", None),
+            // an empty or unusable proxy falls through to the next one
+            (&[("https_proxy", ""), ("HTTPS_PROXY", P)], "https://example.com/", VIA_P),
+            (&[("HTTPS_PROXY", "invalid://proxy.example"), ("ALL_PROXY", "http://all.example:8080")], "https://example.com/", VIA_ALL),
+            (&[("HTTPS_PROXY", "http://proxy.example:65536"), ("ALL_PROXY", "http://all.example:8080")], "https://example.com/", VIA_ALL),
+            (&[("HTTPS_PROXY", "http://proxy.example:65536?tag=@foo"), ("ALL_PROXY", "http://all.example:8080")], "https://example.com/", VIA_ALL),
+        ];
+        let bad: Vec<String> = cases.iter()
+            .map(|(env, url, want)| (env, url, want, route(env, url)))
+            .filter(|(_, _, want, got)| got.as_deref() != **want)
+            .map(|(env, url, want, got)| format!("{env:?} {url}: want {want:?}, got {got:?}"))
+            .collect();
+        assert!(bad.is_empty(), "{} route(s) differ from curl:\n{}", bad.len(), bad.join("\n"));
     }
 }
 
