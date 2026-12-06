@@ -98,4 +98,5 @@ replacing itself from a published release and finishing the command, on macOS an
   each check would add that much to a command
 - [x] 0.3.2: VERSION from HF raw/ (no redirect: one connection), 20 s timeout, checks every TTE_UPDATE_MINUTES (default
   15) instead of every minute. Proof: a 0.2.99 build updated itself to the published 0.3.1 via raw/
-- [ ] 0.3.2 merged, released; Madhav reinstalls once more (0.3.1's 3 s timeout cannot reach his proxy), then update works there
+- [x] 0.3.2 reviewed (sol-loop, 2 rounds: approved), merged (trail #113), released; on Madhav's machine: tts-engine update
+  through his proxy ok in 4.4 s (updated false, 0.3.2), speak 2.6 s wall
