@@ -815,6 +815,14 @@ fn res3_dec<'a>(s: &'a Store, p: &str) -> Res<[ResUnit<'a>; 3]> {
 }
 
 impl<'a> Codec<'a> {
+    /// Builds the decoder's Winograd weights now; otherwise the first decoded batch waits for them (~0.9 s).
+    pub fn warm(&self) {
+        let convs = [&self.conv0, &self.conv1].into_iter().chain(self.blocks.iter().flat_map(|b| b.res.iter().flat_map(|r| [&r.c1, &r.c2])));
+        for c in convs {
+            if let Some(u) = &c.wino { u.get_or_init(|| wino_weights(c.w, c.co, c.ci)); }
+        }
+    }
+
     pub fn load(s: &'a Store) -> Res<Codec<'a>> {
         let q = "codec.quantizer";
         let mut blocks = Vec::new();

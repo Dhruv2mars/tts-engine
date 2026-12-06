@@ -315,7 +315,7 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
     let (tok, mut voice) = {
         let pool = Pool::new(total);
         let (tok, voice) = std::thread::scope(|s| -> Res<_> {
-            let th = s.spawn(|| Text::load(&dir.join("tokenizer.json")));
+            let th = s.spawn(|| { codec.warm(); Text::load(&dir.join("tokenizer.json")) });
             // (7-tap codec convs run from their Winograd transform; their own weights stay unread)
             store.prefault(&pool, |n| ar_tensor(n, o.fast) || (codec_decode_tensor(n) && !store.meta_of(n).is_ok_and(|m| crate::codec::wino_shape(&m.shape, 1))));
             lap("prefault");
