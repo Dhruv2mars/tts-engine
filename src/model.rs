@@ -32,11 +32,17 @@ impl<'a> Mat<'a> {
             Ok(Mat::Bf16(s.bf16(name)?))
         }
     }
+    /// The vector layout `matvec_n` wants.
+    fn prep(&self) -> k::Prep {
+        k::prep_kind(matches!(self, Mat::Q8(..)))
+    }
+    /// out[b * ostride + i] = row (rows.start + i) . x_b for `nb` vectors prepared with `prep`.
+    /// Safety: out must be valid for those writes, and threads must write disjoint rows.
     #[inline]
-    fn matvec(&self, cols: usize, rows: std::ops::Range<usize>, x: &[f32], out: &mut [f32]) {
+    unsafe fn matvec_n(&self, cols: usize, rows: std::ops::Range<usize>, xs: &[f32], nb: usize, out: *mut f32, ostride: usize) {
         match self {
-            Mat::Bf16(w) => k::matvec_bf16(w, cols, rows, x, out),
-            Mat::Q8(q, s) => k::matvec_q8(q, s, cols, rows, x, out),
+            Mat::Bf16(w) => k::matvec_bf16_n(w, cols, rows, xs, nb, out, ostride),
+            Mat::Q8(q, s) => k::matvec_q8_n(q, s, cols, rows, xs, nb, out, ostride),
         }
     }
     /// Rows as f32 (for the batched prompt pass).
@@ -179,10 +185,12 @@ struct Scratch {
     qkv: Vec<f32>,
     att: Vec<f32>,
     g: Vec<f32>,
+    /// the current product's input vectors in the kernel's layout
+    xp: Vec<f32>,
 }
 impl Scratch {
     fn new(nb: usize) -> Scratch {
-        Scratch { h: vec![0.0; nb * DIM], qkv: vec![0.0; nb * QKV], att: vec![0.0; nb * DIM], g: vec![0.0; nb * 2 * FFN] }
+        Scratch { h: vec![0.0; nb * DIM], qkv: vec![0.0; nb * QKV], att: vec![0.0; nb * DIM], g: vec![0.0; nb * 2 * FFN], xp: Vec::with_capacity(nb * FFN) }
     }
 }
 
@@ -244,13 +252,14 @@ impl<'a> Model<'a> {
             k::rmsnorm(&x[b * DIM..(b + 1) * DIM], &l.attn_norm, EPS, &mut s.h[b * DIM..(b + 1) * DIM]);
         }
         {
+            k::prep(l.wqkv.prep(), &s.h[..nb * DIM], DIM, &mut s.xp);
             let o = SyncPtr::new(&mut s.qkv);
-            let h = &s.h;
+            let xp = &s.xp;
             pool.run_rows(QKV, chunk_rows(DIM), |r| {
-                for b in 0..nb {
-                    let out = unsafe { o.slice(b * QKV + r.start..b * QKV + r.end) };
-                    l.wqkv.matvec(DIM, r.clone(), &h[b * DIM..(b + 1) * DIM], out);
-                    if let Some(bias) = &l.bqkv {
+                unsafe { l.wqkv.matvec_n(DIM, r.clone(), xp, nb, o.ptr().add(r.start), QKV) };
+                if let Some(bias) = &l.bqkv {
+                    for b in 0..nb {
+                        let out = unsafe { o.slice(b * QKV + r.start..b * QKV + r.end) };
                         for (v, bb) in out.iter_mut().zip(&bias[r.clone()]) { *v += bb; }
                     }
                 }
@@ -300,15 +309,16 @@ impl<'a> Model<'a> {
             });
         }
         {
+            k::prep(l.wo.prep(), &s.att[..nb * DIM], DIM, &mut s.xp);
             let xo = SyncPtr::new(x);
-            let att = &s.att;
+            let xp = &s.xp;
             pool.run_rows(DIM, chunk_rows(DIM), |r| {
-                let mut tmp = [0f32; DIM];
-                let tmp = &mut tmp[..r.len()];
+                let n = r.len();
+                let mut tmp = vec![0f32; nb * n];
+                unsafe { l.wo.matvec_n(DIM, r.clone(), xp, nb, tmp.as_mut_ptr(), n) };
                 for b in 0..nb {
-                    l.wo.matvec(DIM, r.clone(), &att[b * DIM..(b + 1) * DIM], tmp);
                     let xs = unsafe { xo.slice(b * DIM + r.start..b * DIM + r.end) };
-                    for (a, v) in xs.iter_mut().zip(tmp.iter()) { *a += v; }
+                    for (a, v) in xs.iter_mut().zip(&tmp[b * n..(b + 1) * n]) { *a += v; }
                 }
             });
         }
@@ -316,30 +326,34 @@ impl<'a> Model<'a> {
             k::rmsnorm(&x[b * DIM..(b + 1) * DIM], &l.ffn_norm, EPS, &mut s.h[b * DIM..(b + 1) * DIM]);
         }
         {
+            k::prep(l.w1.prep(), &s.h[..nb * DIM], DIM, &mut s.xp);
             let go = SyncPtr::new(&mut s.g);
-            let h = &s.h;
+            let xp = &s.xp;
             pool.run_rows(FFN, chunk_rows(2 * DIM), |r| {
+                unsafe {
+                    l.w1.matvec_n(DIM, r.clone(), xp, nb, go.ptr().add(r.start), 2 * FFN);
+                    l.w3.matvec_n(DIM, r.clone(), xp, nb, go.ptr().add(FFN + r.start), 2 * FFN);
+                }
                 for b in 0..nb {
                     let g0 = b * 2 * FFN;
                     let a = unsafe { go.slice(g0 + r.start..g0 + r.end) };
                     let c = unsafe { go.slice(g0 + FFN + r.start..g0 + FFN + r.end) };
-                    let hb = &h[b * DIM..(b + 1) * DIM];
-                    l.w1.matvec(DIM, r.clone(), hb, a);
-                    l.w3.matvec(DIM, r.clone(), hb, c);
                     for (u, v) in a.iter_mut().zip(c.iter()) { *u = k::silu(*u) * v; }
                 }
             });
         }
         {
+            let gs: Vec<f32> = (0..nb).flat_map(|b| s.g[b * 2 * FFN..b * 2 * FFN + FFN].iter().copied()).collect();
+            k::prep(l.w2.prep(), &gs, FFN, &mut s.xp);
             let xo = SyncPtr::new(x);
-            let g = &s.g;
+            let xp = &s.xp;
             pool.run_rows(DIM, chunk_rows(FFN), |r| {
-                let mut tmp = [0f32; DIM];
-                let tmp = &mut tmp[..r.len()];
+                let n = r.len();
+                let mut tmp = vec![0f32; nb * n];
+                unsafe { l.w2.matvec_n(FFN, r.clone(), xp, nb, tmp.as_mut_ptr(), n) };
                 for b in 0..nb {
-                    l.w2.matvec(FFN, r.clone(), &g[b * 2 * FFN..b * 2 * FFN + FFN], tmp);
                     let xs = unsafe { xo.slice(b * DIM + r.start..b * DIM + r.end) };
-                    for (a, v) in xs.iter_mut().zip(tmp.iter()) { *a += v; }
+                    for (a, v) in xs.iter_mut().zip(&tmp[b * n..(b + 1) * n]) { *a += v; }
                 }
             });
         }
@@ -349,11 +363,12 @@ impl<'a> Model<'a> {
     fn semantic_logits(&self, pool: &Pool, hn: &[f32], out: &mut [f32]) {
         let nb = hn.len() / DIM;
         let n = SEM_N + 1;
+        let mut xp = Vec::new();
+        k::prep(k::prep_kind(false), hn, DIM, &mut xp);
         let o = SyncPtr::new(out);
-        pool.run_rows(n, chunk_rows(DIM), |r| {
-            for b in 0..nb {
-                k::matvec_bf16(self.sem_head, DIM, r.clone(), &hn[b * DIM..(b + 1) * DIM], unsafe { o.slice(b * n + r.start..b * n + r.end) });
-            }
+        let xp = &xp;
+        pool.run_rows(n, chunk_rows(DIM), |r| unsafe {
+            k::matvec_bf16_n(self.sem_head, DIM, r.clone(), xp, nb, o.ptr().add(r.start), n);
         });
     }
 
@@ -394,13 +409,12 @@ impl<'a> Model<'a> {
             for b in 0..nb {
                 k::rmsnorm(&x[b * DIM..(b + 1) * DIM], &self.fast_norm, EPS, &mut s.h[b * DIM..(b + 1) * DIM]);
             }
-            let o = SyncPtr::new(out);
-            let h = &s.h;
             let fo = &self.fast_out;
-            pool.run_rows(CB, chunk_rows(DIM), |r| {
-                for b in 0..nb {
-                    fo.matvec(DIM, r.clone(), &h[b * DIM..(b + 1) * DIM], unsafe { o.slice(b * CB + r.start..b * CB + r.end) });
-                }
+            k::prep(fo.prep(), &s.h[..nb * DIM], DIM, &mut s.xp);
+            let o = SyncPtr::new(out);
+            let xp = &s.xp;
+            pool.run_rows(CB, chunk_rows(DIM), |r| unsafe {
+                fo.matvec_n(DIM, r.clone(), xp, nb, o.ptr().add(r.start), CB);
             });
         }
     }

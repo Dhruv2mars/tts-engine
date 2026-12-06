@@ -262,7 +262,7 @@ pub(super) unsafe fn axpy_tile_avx2(rs: Range<usize>, n: usize, ci: usize, x: *c
 pub(super) unsafe fn dot_any(os: Range<usize>, n: usize, k: usize, a: *const f32, lda: usize, b: *const f32, ldb: usize, out: *mut f32, ldo: usize) {
     #[cfg(target_arch = "x86_64")]
     {
-        if kernels::isa() == kernels::Isa::Avx2 {
+        if kernels::has_avx2() {
             return dot_tile_avx2(os, n, k, a, lda, b, ldb, out, ldo);
         }
         dot_tile::<false>(os, n, k, a, lda, b, ldb, out, ldo)
@@ -275,7 +275,7 @@ pub(super) unsafe fn dot_any(os: Range<usize>, n: usize, k: usize, a: *const f32
 pub(super) unsafe fn axpy_any(rs: Range<usize>, n: usize, ci: usize, x: *const f32, ldx: usize, w: *const f32, ldw: usize, y: *mut f32, ldy: usize) {
     #[cfg(target_arch = "x86_64")]
     {
-        if kernels::isa() == kernels::Isa::Avx2 {
+        if kernels::has_avx2() {
             return axpy_tile_avx2(rs, n, ci, x, ldx, w, ldw, y, ldy);
         }
         axpy_tile::<false>(rs, n, ci, x, ldx, w, ldw, y, ldy)
@@ -387,7 +387,7 @@ pub(super) unsafe fn snake_row_avx2(x: &[f32], a: &[f32], inv: &[f32], out: &mut
 #[inline]
 pub(super) fn snake_row(x: &[f32], a: &[f32], inv: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    let ok = if kernels::isa() == kernels::Isa::Avx2 { unsafe { snake_row_avx2(x, a, inv, out) } } else { snake_row_impl(x, a, inv, out) };
+    let ok = if kernels::has_avx2() { unsafe { snake_row_avx2(x, a, inv, out) } } else { snake_row_impl(x, a, inv, out) };
     #[cfg(not(target_arch = "x86_64"))]
     let ok = snake_row_impl(x, a, inv, out);
     if !ok {

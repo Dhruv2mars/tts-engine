@@ -30,6 +30,7 @@ pub enum Isa {
     Scalar,
     Neon,
     Avx2,
+    Avx512,
 }
 
 static ISA: AtomicU8 = AtomicU8::new(255);
@@ -37,20 +38,36 @@ static ISA: AtomicU8 = AtomicU8::new(255);
 pub fn isa() -> Isa {
     let v = ISA.load(Ordering::Relaxed);
     if v != 255 {
-        return match v { 1 => Isa::Neon, 2 => Isa::Avx2, _ => Isa::Scalar };
+        return match v { 1 => Isa::Neon, 2 => Isa::Avx2, 3 => Isa::Avx512, _ => Isa::Scalar };
     }
     let forced = std::env::var("TTE_ISA").ok();
     #[cfg(target_arch = "aarch64")]
     let mut detected = Isa::Neon;
     #[cfg(target_arch = "x86_64")]
-    let mut detected = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") { Isa::Avx2 } else { Isa::Scalar };
+    let mut detected = if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma") {
+        Isa::Avx512
+    } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        Isa::Avx2
+    } else {
+        Isa::Scalar
+    };
+    #[cfg(target_arch = "x86_64")]
+    if forced.as_deref() == Some("avx2") && detected == Isa::Avx512 {
+        detected = Isa::Avx2;
+    }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut detected = Isa::Scalar;
     if forced.as_deref() == Some("scalar") {
         detected = Isa::Scalar;
     }
-    ISA.store(match detected { Isa::Scalar => 0, Isa::Neon => 1, Isa::Avx2 => 2 }, Ordering::Relaxed);
+    ISA.store(match detected { Isa::Scalar => 0, Isa::Neon => 1, Isa::Avx2 => 2, Isa::Avx512 => 3 }, Ordering::Relaxed);
     detected
+}
+
+/// AVX2 + FMA available (true on AVX-512 machines too).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub fn has_avx2() -> bool {
+    matches!(isa(), Isa::Avx2 | Isa::Avx512)
 }
 
 // ---------------------------------------------------------------- bf16 matvec
@@ -64,7 +81,7 @@ pub fn matvec_bf16(w: &[u16], cols: usize, rows: std::ops::Range<usize>, x: &[f3
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => unsafe { neon::matvec_bf16(base, cols, x, out) },
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => unsafe { avx2::matvec_bf16(base, cols, x, out) },
+        Isa::Avx2 | Isa::Avx512 => unsafe { avx2::matvec_bf16(base, cols, x, out) },
         _ => {
             for (r, o) in out.iter_mut().enumerate() {
                 let row = &base[r * cols..(r + 1) * cols];
@@ -88,7 +105,7 @@ pub fn matvec_q8(q: &[i8], s: &[f32], cols: usize, rows: std::ops::Range<usize>,
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => unsafe { neon::matvec_q8(qb, sb, cols, x, out) },
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => unsafe { avx2::matvec_q8(qb, sb, cols, x, out) },
+        Isa::Avx2 | Isa::Avx512 => unsafe { avx2::matvec_q8(qb, sb, cols, x, out) },
         _ => {
             for (r, o) in out.iter_mut().enumerate() {
                 let mut acc = 0f32;
@@ -125,6 +142,384 @@ pub fn quantize_q8(w: &[f32], cols: usize) -> (Vec<i8>, Vec<f32>) {
         }
     }
     (q, s)
+}
+
+
+// ---------------------------------------------------------------- multi-vector matvec (x86)
+//
+// The x86 kernels read the weights in their packed form without cross-lane shuffles: a 32-bit lane
+// holding bf16 pair (a, b) gives b as f32 with one AND and a with one shift, and a lane of four
+// int8 gives each byte with two shifts. The vectors are pre-split to match (`prep`): even then odd
+// elements for bf16, four stride-4 streams for int8. Each weight tile is applied to up to 8
+// vectors (batched sequences) while it is in registers.
+
+/// The layout `matvec_n` expects for `nb` vectors of `cols` (row-major [nb][cols]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Prep {
+    Plain,
+    EvenOdd,
+    Stride4,
+}
+
+pub fn prep_kind(q8: bool) -> Prep {
+    match isa() {
+        Isa::Avx2 | Isa::Avx512 => if q8 { Prep::Stride4 } else { Prep::EvenOdd },
+        _ => Prep::Plain,
+    }
+}
+
+/// Rearranges `nb` vectors of `cols` into the kernel's layout.
+pub fn prep(kind: Prep, xs: &[f32], cols: usize, out: &mut Vec<f32>) {
+    out.clear();
+    match kind {
+        Prep::Plain => out.extend_from_slice(xs),
+        Prep::EvenOdd => {
+            for x in xs.chunks_exact(cols) {
+                out.extend(x.iter().step_by(2));
+                out.extend(x.iter().skip(1).step_by(2));
+            }
+        }
+        Prep::Stride4 => {
+            for x in xs.chunks_exact(cols) {
+                for j in 0..4 {
+                    out.extend(x.iter().skip(j).step_by(4));
+                }
+            }
+        }
+    }
+}
+
+/// out[b * ostride + i] = dot(row rows.start + i, x_b) for nb prepared vectors (bf16 weights).
+/// Safety: out must be valid for nb * ostride writes at the given offsets.
+pub unsafe fn matvec_bf16_n(w: &[u16], cols: usize, rows: std::ops::Range<usize>, xs: &[f32], nb: usize, out: *mut f32, ostride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    let base = &w[rows.start * cols..rows.end * cols];
+    let n = rows.len();
+    match isa() {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512 => {
+            let mut b0 = 0;
+            while b0 < nb {
+                let k = (nb - b0).min(8);
+                x512::bf16(base, cols, n, &xs[b0 * cols..], k, out.add(b0 * ostride), ostride);
+                b0 += k;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => {
+            let mut b0 = 0;
+            while b0 < nb {
+                let k = (nb - b0).min(4);
+                x256::bf16(base, cols, n, &xs[b0 * cols..], k, out.add(b0 * ostride), ostride);
+                b0 += k;
+            }
+        }
+        _ => {
+            for b in 0..nb {
+                matvec_bf16(w, cols, rows.clone(), &xs[b * cols..(b + 1) * cols], std::slice::from_raw_parts_mut(out.add(b * ostride), n));
+            }
+        }
+    }
+}
+
+/// As `matvec_bf16_n` for int8 weights with per-64 scales.
+pub unsafe fn matvec_q8_n(q: &[i8], s: &[f32], cols: usize, rows: std::ops::Range<usize>, xs: &[f32], nb: usize, out: *mut f32, ostride: usize) {
+    let n = rows.len();
+    match isa() {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512 | Isa::Avx2 => {
+            let g = cols / Q8_GROUP;
+            let (qb, sb) = (&q[rows.start * cols..rows.end * cols], &s[rows.start * g..rows.end * g]);
+            let wide = isa() == Isa::Avx512;
+            let mut b0 = 0;
+            while b0 < nb {
+                let k = (nb - b0).min(4);
+                if wide {
+                    x512::q8(qb, sb, cols, n, &xs[b0 * cols..], k, out.add(b0 * ostride), ostride);
+                } else {
+                    x256::q8(qb, sb, cols, n, &xs[b0 * cols..], k, out.add(b0 * ostride), ostride);
+                }
+                b0 += k;
+            }
+        }
+        _ => {
+            for b in 0..nb {
+                matvec_q8(q, s, cols, rows.clone(), &xs[b * cols..(b + 1) * cols], std::slice::from_raw_parts_mut(out.add(b * ostride), n));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! dispatch_rb {
+    ($f:ident, $nb:expr, $($a:expr),*) => {
+        match $nb {
+            1 => $f::<1>($($a),*),
+            2 => $f::<2>($($a),*),
+            3 => $f::<3>($($a),*),
+            4 => $f::<4>($($a),*),
+            5 => $f::<5>($($a),*),
+            6 => $f::<6>($($a),*),
+            7 => $f::<7>($($a),*),
+            _ => $f::<8>($($a),*),
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x256 {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let lo = _mm256_castps256_ps128(v);
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s));
+        _mm_cvtss_f32(s)
+    }
+
+    /// R rows x B vectors, 16 columns per step, separate even/odd accumulators.
+    #[inline(always)]
+    unsafe fn bf16_rb<const R: usize, const B: usize>(w: *const u16, cols: usize, xs: *const f32, out: *mut f32, ostride: usize) {
+        let half = cols / 2;
+        let hi = _mm256_set1_epi32(0xFFFF0000u32 as i32);
+        let mut ae = [[_mm256_setzero_ps(); B]; R];
+        let mut ao = [[_mm256_setzero_ps(); B]; R];
+        let mut i = 0;
+        while i < cols {
+            for r in 0..R {
+                let v = _mm256_loadu_si256(w.add(r * cols + i) as *const __m256i);
+                let we = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(v));
+                let wo = _mm256_castsi256_ps(_mm256_and_si256(v, hi));
+                for b in 0..B {
+                    let xb = xs.add(b * cols + i / 2);
+                    ae[r][b] = _mm256_fmadd_ps(we, _mm256_loadu_ps(xb), ae[r][b]);
+                    ao[r][b] = _mm256_fmadd_ps(wo, _mm256_loadu_ps(xb.add(half)), ao[r][b]);
+                }
+            }
+            i += 16;
+        }
+        for r in 0..R {
+            for b in 0..B {
+                *out.add(b * ostride + r) = hsum(_mm256_add_ps(ae[r][b], ao[r][b]));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn bf16_b<const B: usize>(w: &[u16], cols: usize, n: usize, xs: &[f32], out: *mut f32, ostride: usize) {
+        let rb = if B == 1 { 4 } else if B == 2 { 2 } else { 1 };
+        let mut r = 0;
+        while r + rb <= n {
+            let wp = w.as_ptr().add(r * cols);
+            match rb {
+                4 => bf16_rb::<4, B>(wp, cols, xs.as_ptr(), out.add(r), ostride),
+                2 => bf16_rb::<2, B>(wp, cols, xs.as_ptr(), out.add(r), ostride),
+                _ => bf16_rb::<1, B>(wp, cols, xs.as_ptr(), out.add(r), ostride),
+            }
+            r += rb;
+        }
+        while r < n {
+            bf16_rb::<1, B>(w.as_ptr().add(r * cols), cols, xs.as_ptr(), out.add(r), ostride);
+            r += 1;
+        }
+    }
+
+    pub unsafe fn bf16(w: &[u16], cols: usize, n: usize, xs: &[f32], nb: usize, out: *mut f32, ostride: usize) {
+        match nb {
+            1 => bf16_b::<1>(w, cols, n, xs, out, ostride),
+            2 => bf16_b::<2>(w, cols, n, xs, out, ostride),
+            3 => bf16_b::<3>(w, cols, n, xs, out, ostride),
+            _ => bf16_b::<4>(w, cols, n, xs, out, ostride),
+        }
+    }
+
+    /// int8: 32 columns per step as four stride-4 vectors of 8, one f32 accumulator per group of 64.
+    #[inline(always)]
+    unsafe fn q8_rb<const R: usize, const B: usize>(q: *const i8, s: *const f32, cols: usize, xs: *const f32, out: *mut f32, ostride: usize) {
+        let quarter = cols / 4;
+        let g = cols / super::Q8_GROUP;
+        let mut tot = [[_mm256_setzero_ps(); B]; R];
+        for gi in 0..g {
+            let mut p = [[_mm256_setzero_ps(); B]; R];
+            for half in 0..2 {
+                let i = gi * 64 + half * 32;
+                for r in 0..R {
+                    let v = _mm256_loadu_si256(q.add(r * cols + i) as *const __m256i);
+                    let w0 = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<24>(v)));
+                    let w1 = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<16>(v)));
+                    let w2 = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<8>(v)));
+                    let w3 = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(v));
+                    for b in 0..B {
+                        let xb = xs.add(b * cols + i / 4);
+                        let mut a = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xb), p[r][b]);
+                        a = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb.add(quarter)), a);
+                        a = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb.add(2 * quarter)), a);
+                        p[r][b] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb.add(3 * quarter)), a);
+                    }
+                }
+            }
+            for r in 0..R {
+                let sc = _mm256_set1_ps(*s.add(r * g + gi));
+                for b in 0..B {
+                    tot[r][b] = _mm256_fmadd_ps(p[r][b], sc, tot[r][b]);
+                }
+            }
+        }
+        for r in 0..R {
+            for b in 0..B {
+                *out.add(b * ostride + r) = hsum(tot[r][b]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn q8_b<const B: usize>(q: &[i8], s: &[f32], cols: usize, n: usize, xs: &[f32], out: *mut f32, ostride: usize) {
+        let g = cols / super::Q8_GROUP;
+        let rb = if B == 1 { 2 } else { 1 };
+        let mut r = 0;
+        while r + rb <= n {
+            if rb == 2 {
+                q8_rb::<2, B>(q.as_ptr().add(r * cols), s.as_ptr().add(r * g), cols, xs.as_ptr(), out.add(r), ostride);
+            } else {
+                q8_rb::<1, B>(q.as_ptr().add(r * cols), s.as_ptr().add(r * g), cols, xs.as_ptr(), out.add(r), ostride);
+            }
+            r += rb;
+        }
+        while r < n {
+            q8_rb::<1, B>(q.as_ptr().add(r * cols), s.as_ptr().add(r * g), cols, xs.as_ptr(), out.add(r), ostride);
+            r += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn q8(q: &[i8], s: &[f32], cols: usize, n: usize, xs: &[f32], nb: usize, out: *mut f32, ostride: usize) {
+        match nb {
+            1 => q8_b::<1>(q, s, cols, n, xs, out, ostride),
+            2 => q8_b::<2>(q, s, cols, n, xs, out, ostride),
+            3 => q8_b::<3>(q, s, cols, n, xs, out, ostride),
+            _ => q8_b::<4>(q, s, cols, n, xs, out, ostride),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x512 {
+    use std::arch::x86_64::*;
+
+    /// R rows x B vectors, 32 columns per step, separate even/odd accumulators.
+    #[inline(always)]
+    unsafe fn bf16_rb<const R: usize, const B: usize>(w: *const u16, cols: usize, xs: *const f32, out: *mut f32, ostride: usize) {
+        let half = cols / 2;
+        let hi = _mm512_set1_epi32(0xFFFF0000u32 as i32);
+        let mut ae = [[_mm512_setzero_ps(); B]; R];
+        let mut ao = [[_mm512_setzero_ps(); B]; R];
+        let mut i = 0;
+        while i < cols {
+            for r in 0..R {
+                let v = _mm512_loadu_si512(w.add(r * cols + i) as *const _);
+                let we = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(v));
+                let wo = _mm512_castsi512_ps(_mm512_and_si512(v, hi));
+                for b in 0..B {
+                    let xb = xs.add(b * cols + i / 2);
+                    ae[r][b] = _mm512_fmadd_ps(we, _mm512_loadu_ps(xb), ae[r][b]);
+                    ao[r][b] = _mm512_fmadd_ps(wo, _mm512_loadu_ps(xb.add(half)), ao[r][b]);
+                }
+            }
+            i += 32;
+        }
+        for r in 0..R {
+            for b in 0..B {
+                *out.add(b * ostride + r) = _mm512_reduce_add_ps(_mm512_add_ps(ae[r][b], ao[r][b]));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn bf16_b<const B: usize>(w: &[u16], cols: usize, n: usize, xs: &[f32], out: *mut f32, ostride: usize) {
+        let rb = if B <= 2 { 4 } else if B <= 4 { 2 } else { 1 };
+        let mut r = 0;
+        while r + rb <= n {
+            let wp = w.as_ptr().add(r * cols);
+            match rb {
+                4 => bf16_rb::<4, B>(wp, cols, xs.as_ptr(), out.add(r), ostride),
+                2 => bf16_rb::<2, B>(wp, cols, xs.as_ptr(), out.add(r), ostride),
+                _ => bf16_rb::<1, B>(wp, cols, xs.as_ptr(), out.add(r), ostride),
+            }
+            r += rb;
+        }
+        while r < n {
+            bf16_rb::<1, B>(w.as_ptr().add(r * cols), cols, xs.as_ptr(), out.add(r), ostride);
+            r += 1;
+        }
+    }
+
+    pub unsafe fn bf16(w: &[u16], cols: usize, n: usize, xs: &[f32], nb: usize, out: *mut f32, ostride: usize) {
+        dispatch_rb!(bf16_b, nb, w, cols, n, xs, out, ostride)
+    }
+
+    /// int8: one group of 64 columns per step as four stride-4 vectors of 16.
+    #[inline(always)]
+    unsafe fn q8_rb<const R: usize, const B: usize>(q: *const i8, s: *const f32, cols: usize, xs: *const f32, out: *mut f32, ostride: usize) {
+        let quarter = cols / 4;
+        let g = cols / super::Q8_GROUP;
+        let mut tot = [[_mm512_setzero_ps(); B]; R];
+        for gi in 0..g {
+            let i = gi * 64;
+            for r in 0..R {
+                let v = _mm512_loadu_si512(q.add(r * cols + i) as *const _);
+                let w0 = _mm512_cvtepi32_ps(_mm512_srai_epi32::<24>(_mm512_slli_epi32::<24>(v)));
+                let w1 = _mm512_cvtepi32_ps(_mm512_srai_epi32::<24>(_mm512_slli_epi32::<16>(v)));
+                let w2 = _mm512_cvtepi32_ps(_mm512_srai_epi32::<24>(_mm512_slli_epi32::<8>(v)));
+                let w3 = _mm512_cvtepi32_ps(_mm512_srai_epi32::<24>(v));
+                let sc = _mm512_set1_ps(*s.add(r * g + gi));
+                for b in 0..B {
+                    let xb = xs.add(b * cols + i / 4);
+                    let mut a = _mm512_mul_ps(w0, _mm512_loadu_ps(xb));
+                    a = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xb.add(quarter)), a);
+                    a = _mm512_fmadd_ps(w2, _mm512_loadu_ps(xb.add(2 * quarter)), a);
+                    a = _mm512_fmadd_ps(w3, _mm512_loadu_ps(xb.add(3 * quarter)), a);
+                    tot[r][b] = _mm512_fmadd_ps(a, sc, tot[r][b]);
+                }
+            }
+        }
+        for r in 0..R {
+            for b in 0..B {
+                *out.add(b * ostride + r) = _mm512_reduce_add_ps(tot[r][b]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn q8_b<const B: usize>(q: &[i8], s: &[f32], cols: usize, n: usize, xs: &[f32], out: *mut f32, ostride: usize) {
+        let g = cols / super::Q8_GROUP;
+        let rb = if B <= 2 { 2 } else { 1 };
+        let mut r = 0;
+        while r + rb <= n {
+            if rb == 2 {
+                q8_rb::<2, B>(q.as_ptr().add(r * cols), s.as_ptr().add(r * g), cols, xs.as_ptr(), out.add(r), ostride);
+            } else {
+                q8_rb::<1, B>(q.as_ptr().add(r * cols), s.as_ptr().add(r * g), cols, xs.as_ptr(), out.add(r), ostride);
+            }
+            r += rb;
+        }
+        while r < n {
+            q8_rb::<1, B>(q.as_ptr().add(r * cols), s.as_ptr().add(r * g), cols, xs.as_ptr(), out.add(r), ostride);
+            r += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn q8(q: &[i8], s: &[f32], cols: usize, n: usize, xs: &[f32], nb: usize, out: *mut f32, ostride: usize) {
+        match nb {
+            1 => q8_b::<1>(q, s, cols, n, xs, out, ostride),
+            2 => q8_b::<2>(q, s, cols, n, xs, out, ostride),
+            3 => q8_b::<3>(q, s, cols, n, xs, out, ostride),
+            _ => q8_b::<4>(q, s, cols, n, xs, out, ostride),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- gemm wrapper
@@ -181,7 +576,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => unsafe { neon::dot(a, b) },
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => unsafe { avx2::dot(a, b) },
+        Isa::Avx2 | Isa::Avx512 => unsafe { avx2::dot(a, b) },
         _ => a.iter().zip(b).map(|(x, y)| x * y).sum(),
     }
 }
@@ -223,6 +618,41 @@ mod tests {
             }
         }
         assert_eq!(f32_to_bf16(1.0), 0x3f80);
+        // multi-vector kernels: 1..9 vectors, a row range not starting at 0, strided output
+        for &(rows, cols) in &[(11usize, 896usize), (6, 4864)] {
+            let wf: Vec<f32> = (0..rows * cols).map(|_| lcg(&mut seed)).collect();
+            let wb: Vec<u16> = wf.iter().map(|&v| f32_to_bf16(v)).collect();
+            let (q, s) = quantize_q8(&wf, cols);
+            let g = cols / Q8_GROUP;
+            for nb in 1..=9 {
+                let xs: Vec<f32> = (0..nb * cols).map(|_| lcg(&mut seed)).collect();
+                let (r0, r1, os) = (1, rows, rows + 3);
+                for q8 in [false, true] {
+                    let mut xp = Vec::new();
+                    prep(prep_kind(q8), &xs, cols, &mut xp);
+                    let mut out = vec![0f32; nb * os];
+                    unsafe {
+                        if q8 {
+                            matvec_q8_n(&q, &s, cols, r0..r1, &xp, nb, out.as_mut_ptr(), os);
+                        } else {
+                            matvec_bf16_n(&wb, cols, r0..r1, &xp, nb, out.as_mut_ptr(), os);
+                        }
+                    }
+                    for b in 0..nb {
+                        for r in r0..r1 {
+                            let x = &xs[b * cols..(b + 1) * cols];
+                            let want: f64 = if q8 {
+                                (0..cols).map(|c| q[r * cols + c] as f64 * s[r * g + c / Q8_GROUP] as f64 * x[c] as f64).sum()
+                            } else {
+                                (0..cols).map(|c| bf16_to_f32(wb[r * cols + c]) as f64 * x[c] as f64).sum()
+                            };
+                            let got = out[b * os + (r - r0)];
+                            assert!((got as f64 - want).abs() < 1e-3, "{:?} q8 {q8} nb {nb} {rows}x{cols} b {b} row {r}: {got} vs {want}", isa());
+                        }
+                    }
+                }
+            }
+        }
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f808000)), 0x3f80); // tie -> even
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f818000)), 0x3f82);
     }
