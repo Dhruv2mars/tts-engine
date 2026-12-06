@@ -270,13 +270,15 @@ impl<'a> Warm<'a> {
 }
 
 /// Runs `f` on a model opened and prepared in this process.
-fn cold<T>(o: &Opts, f: impl FnOnce(&Store, &Warm) -> Res<T>) -> Res<T> {
+/// `f` gets the time setup started, so reported times include it.
+fn cold<T>(o: &Opts, f: impl FnOnce(&Store, &Warm, Instant) -> Res<T>) -> Res<T> {
+    let t_start = Instant::now();
     let mut store = Store::open(&model_dir()?.join("model.tte"))?;
     if std::env::var_os("TTE_HUGEPAGES").is_some() {
         store.make_resident(&Pool::new(threads(o.threads)), |n| ar_tensor(n, o.fast))?;
     }
     let warm = Warm::load(&store)?;
-    f(&store, &warm)
+    f(&store, &warm, t_start)
 }
 
 /// `speak`, in this process or (with `engine`) in the background engine with its loaded model.
@@ -294,8 +296,8 @@ pub fn speak_with(args: &[String], engine: Option<(&Store, &Warm)>) -> Res<()> {
     }
     if text.trim().is_empty() { return Err("the text is empty".into()); }
     match engine {
-        Some((store, warm)) => run_speak(&o, &text, None, store, warm),
-        None => cold(&o, |store, warm| run_speak(&o, &text, None, store, warm)),
+        Some((store, warm)) => run_speak(&o, &text, None, store, warm, Instant::now()),
+        None => cold(&o, |store, warm, t| run_speak(&o, &text, None, store, warm, t)),
     }
     .map(|_| ())
 }
@@ -342,8 +344,7 @@ struct CodecOut {
     first_audio_ms: Option<f64>,
 }
 
-pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>, store: &Store, warm: &Warm) -> Res<SpeakResult> {
-    let t_start = Instant::now();
+pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>, store: &Store, warm: &Warm, t_start: Instant) -> Res<SpeakResult> {
     let trace = std::env::var_os("TTE_TRACE").is_some();
     let lap = |what: &str| if trace { eprintln!("[{:7.1} ms] {what}", t_start.elapsed().as_secs_f64() * 1e3) };
     let total = threads(o.threads);
@@ -536,7 +537,7 @@ pub fn bench_cmd(args: &[String]) -> Res<()> {
     o.quiet = true;
     let text = "The quick brown fox jumps over the lazy dog. It was a bright, cold day in April, and the clocks were striking thirteen.";
     let out = crate::fetch::home().join(format!("bench-{}.wav", std::process::id()));
-    let r = cold(&o, |store, warm| run_speak(&o, text, Some(&out), store, warm));
+    let r = cold(&o, |store, warm, t| run_speak(&o, text, Some(&out), store, warm, t));
     let _ = std::fs::remove_file(&out);
     let r = r?;
     eprintln!("bench: {:.2}s audio in {:.2}s (RTF {:.3})", r.audio_s, r.wall_s, r.wall_s / r.audio_s);
