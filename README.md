@@ -1,5 +1,7 @@
 # tts-engine
 
+<sub>Developed on <a href="https://entire.com/et/dhruv2mars/tts-engine">Entire</a>. The GitHub copy is a read-only mirror for CI; open issues and changes on Entire.</sub>
+
 A command-line text-to-speech engine for [Edge0/Audio8-TTS-Realistic-Air](https://huggingface.co/Edge0/Audio8-TTS-Realistic-Air)
 (0.6B DualAR model + 44.1 kHz neural codec, 23 languages, zero-shot voice cloning, Apache-2.0), written in Rust for
 CPU-only Linux and macOS machines. No Python, PyTorch, ONNX Runtime or GPU.
