@@ -18,6 +18,7 @@ CPU-only Linux and macOS machines. No Python, PyTorch, ONNX Runtime or GPU.
 Linux (x86_64, aarch64) and macOS (Apple silicon, Intel), no root needed:
 
     curl -fsSL https://huggingface.co/Dhruv2mars/tts-engine/resolve/main/install.sh | sh
+    export PATH="$HOME/.local/bin:$PATH"   # once per shell, unless ~/.local/bin is already on PATH
     tts-engine fetch                     # downloads 2.6 GB from Hugging Face (pinned revision, sha256-checked),
                                          # converts it to ~/.cache/tts-engine/audio8-realistic-air/model.tte (2.9 GB)
     tts-engine speak "Hello there." -o hello.wav

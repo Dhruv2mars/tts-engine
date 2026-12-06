@@ -6,6 +6,7 @@ name: CI
 on:
   push:
     branches-ignore: ['archive/**']
+    tags: ['v*']   # without this, a branches filter alone keeps tag pushes from running CI
   workflow_dispatch:
 
 permissions:
@@ -87,9 +88,11 @@ jobs:
         include:
           - { name: linux-x86_64, os: ubuntu-24.04 }
           - { name: linux-aarch64, os: ubuntu-24.04-arm }
-          - { name: macos, os: macos-15 }
+          - { name: macos-arm64, os: macos-15 }
+          - { name: macos-x86_64, os: macos-15-intel }
           - { name: debian-x86_64, os: ubuntu-24.04, image: 'debian:12-slim' }
           - { name: alpine-x86_64, os: ubuntu-24.04, image: 'alpine:3.22' }
+          - { name: alpine-aarch64, os: ubuntu-24.04-arm, image: 'alpine:3.22' }
     steps:
       - uses: actions/checkout@v5
         with:

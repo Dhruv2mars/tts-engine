@@ -29,5 +29,9 @@ EOF
 
 hf repos create "$hf_repo" --no-private --exist-ok >/dev/null
 hf upload "$hf_repo" "$tmp" . --commit-message "tts-engine $tag"
-hf repos tag create "$hf_repo" "$tag" -m "tts-engine $tag" 2>/dev/null || echo "tag $tag already exists on $hf_repo"
+if curl -fsS "https://huggingface.co/api/models/$hf_repo/refs" | jq -e --arg t "$tag" '.tags[] | select(.name == $t)' >/dev/null; then
+  echo "tag $tag already on $hf_repo; left as is (delete it first to move it)"
+else
+  hf repos tag create "$hf_repo" "$tag" -m "tts-engine $tag"
+fi
 echo "published https://huggingface.co/$hf_repo/tree/$tag"
