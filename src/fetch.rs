@@ -56,10 +56,23 @@ fn env_values(name: &str) -> impl Iterator<Item = String> {
     [name.to_string(), name.to_uppercase()].into_iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.trim().is_empty())
 }
 
+/// Whether a proxy URL's explicit port, if any, is a valid port number.
+fn port_ok(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let tail = host.rsplit_once(']').map_or(host, |(_, t)| t); // after an IPv6 literal
+    tail.rsplit_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_ok_and(|n| n > 0))
+}
+
 fn env_proxy() -> Option<ureq::Proxy> {
     use ureq::ProxyProtocol::{Http, Https};
-    let bypass: Vec<String> = env_values("no_proxy").flat_map(|v| v.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>()).collect();
+    // like curl: the first non-empty list; "example.com" covers the domain and its subdomains
+    let bypass: Vec<String> = env_values("no_proxy").next().unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty())
+        .flat_map(|e| if e == "*" || e.starts_with(['.', '*']) { vec![e.to_string()] } else { vec![e.to_string(), format!(".{e}")] })
+        .collect();
     env_values("https_proxy").chain(env_values("all_proxy")).find_map(|p| {
+        if !port_ok(&p) { return None; }
         let px = ureq::Proxy::new(&p).ok().filter(|px| matches!(px.protocol(), Http | Https))?;
         let mut b = ureq::Proxy::builder(px.protocol()).host(px.host()).port(px.port());
         if let Some(u) = px.username() { b = b.username(u); }
@@ -132,6 +145,18 @@ fn download(name: &str, sha: Option<&str>, dir: &Path, quiet: bool) -> Res<PathB
 }
 
 /// Ensures `model.tte` + tokenizer exist in the model dir. Returns the model dir.
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proxy_ports() {
+        assert!(super::port_ok("http://127.0.0.1:35205"));
+        assert!(super::port_ok("http://user:pw@proxy.example"));
+        assert!(super::port_ok("http://[::1]:8080/"));
+        assert!(!super::port_ok("http://127.0.0.1:65536"));
+        assert!(!super::port_ok("http://user:pw@[::1]:0"));
+    }
+}
+
 pub fn fetch(keep_source: bool, quiet: bool) -> Res<PathBuf> {
     let dir = model_dir();
     let model = dir.join("model.tte");

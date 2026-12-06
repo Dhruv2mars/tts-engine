@@ -82,7 +82,7 @@ without a request, which frees all its memory (`TTE_IDLE_MINUTES` changes that; 
 Requests run one at a time. Each one gets the caller's stdin, stdout, stderr and working directory, so output,
 streaming, progress and exit codes are the same as a plain run. A new version or different `TTE_*` settings start a
 fresh engine. `TTE_SERVE=0` runs each request in its own process, which frees its memory as soon as it ends. Where
-a sandbox forbids Unix sockets, or the engine exits before it takes the request, `speak` runs in its own process
+a sandbox forbids Unix sockets, or an engine it starts exits before listening, `speak` runs in its own process
 at once.
 
 **Updates.** Installed binaries update themselves. Before `speak`, `voice`, `fetch`, `info` or `bench` runs (at most
