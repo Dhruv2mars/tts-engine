@@ -37,3 +37,16 @@ Decisions:
 - [x] Trail, sol-loop review (4 rounds, GPT-6.2 Sol: approved), merge
 - Ideas not done: lossless 12-bit weights (4-bit exponent window + sparse fixups, -25% bytes); AVX-512 kernels (gemm
   already dispatches AVX-512 for the codec)
+
+**Distribution (6 Dec):** make the CLI one command to install for Madhav (Debian x86_64, no root, proxy: Hugging Face
+and cargo's index reachable; crates.io API and Playwright CDN blocked) and for Linux x86_64/aarch64 + macOS.
+Done = `curl ... | sh` from a clean Linux container installs a working `tts-engine` into ~/.local/bin from the
+published release, and CI proves every target installs.
+
+- [x] install.sh: target detection (glibc >= 2.17 -> gnu, else musl), SHA-256 check, HF then GitHub, cargo fallback
+- [x] CI workflow: test + build 6 targets, install.sh on Ubuntu x64/arm64, macOS, bare Debian and Alpine; v* tag -> GitHub Release
+- [x] scripts/publish-hf.sh: copy a release to huggingface.co/Dhruv2mars/tts-engine; README Install
+- [ ] Local proof: install.sh from local files in fresh debian/alpine containers (amd64 + arm64), macOS clean HOME
+- [ ] GitHub mirror (github-mirror skill): repo, settings, enroll, first mirror, gate
+- [ ] Trail reviewed (sol-loop) and merged; tag v0.1.0; release built; published to HF
+- [ ] End-to-end proof from the published URLs in a fresh container (install, fetch, speak)

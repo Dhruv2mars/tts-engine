@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "Fast, memory-lean CPU text-to-speech CLI for Audio8-TTS-Realistic-Air"
 license = "Apache-2.0"
+repository = "https://github.com/Dhruv2mars/tts-engine"
+homepage = "https://entire.com/et/dhruv2mars/tts-engine"
 
 [[bin]]
 name = "tts-engine"

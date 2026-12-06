@@ -1,0 +1,146 @@
+name: CI
+
+# GitHub is a one-way mirror of the Entire repo (git mirror); this runs on every mirrored push. report.yml reports
+# each run to the Entire trail, whose merge gate requires it. A pushed v* tag also publishes a GitHub Release with
+# the binaries; scripts/publish-hf.sh then copies that release to Hugging Face.
+on:
+  push:
+    branches-ignore: ['archive/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: zig links against glibc 2.17 (runs on any newer distro) and fully static musl
+          - { name: linux-x86_64, os: ubuntu-24.04, targets: x86_64-unknown-linux-gnu.2.17 x86_64-unknown-linux-musl, zig: true }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-gnu.2.17 aarch64-unknown-linux-musl, zig: true }
+          - { name: macos, os: macos-15, targets: aarch64-apple-darwin x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu' }}
+      - if: matrix.zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - if: matrix.zig
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Test
+        run: cargo test --locked
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for t in ${{ matrix.targets }}; do
+            if [ "${{ matrix.zig }}" = true ]; then cargo zigbuild --locked --release --target "$t"; else cargo build --locked --release --target "$t"; fi
+            base=${t%.2.17}   # the glibc suffix is a zig option, not part of the target directory
+            bin=target/$base/release/tts-engine
+            file "$bin"
+            # Smoke test every binary this runner can execute
+            if [ "$base" != x86_64-apple-darwin ]; then "$bin" --version; "$bin" info; fi
+            stage=$(mktemp -d)
+            cp "$bin" LICENSE README.md "$stage/"
+            tar -czf "dist/tts-engine-$base.tar.gz" -C "$stage" tts-engine LICENSE README.md
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  # Installs from the built files with install.sh, as a user would, on each runner OS and a bare Debian container
+  install:
+    needs: build
+    name: install ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: macos, os: macos-15 }
+          - { name: debian-x86_64, os: ubuntu-24.04, image: 'debian:12-slim' }
+          - { name: alpine-x86_64, os: ubuntu-24.04, image: 'alpine:3.22' }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - run: cd dist && (sha256sum -- * 2>/dev/null || shasum -a 256 -- *) > SHA256SUMS && cat SHA256SUMS
+      - name: install.sh into an empty HOME
+        if: ${{ !matrix.image }}
+        run: |
+          set -eu
+          HOME=$(mktemp -d); export HOME
+          TTS_ENGINE_BASE_URL="file://$PWD/dist" sh install.sh
+          "$HOME/.local/bin/tts-engine" --version
+          "$HOME/.local/bin/tts-engine" info
+      - name: install.sh in a bare ${{ matrix.image }} container
+        if: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD:/src:ro" ${{ matrix.image }} sh -euc '
+            if [ -f /etc/alpine-release ]; then apk add --no-cache curl >/dev/null; else apt-get update -qq && apt-get install -y -qq curl >/dev/null; fi
+            useradd -m u 2>/dev/null || adduser -D u
+            su u -c "cd && TTS_ENGINE_BASE_URL=file:///src/dist sh /src/install.sh && ~/.local/bin/tts-engine --version && ~/.local/bin/tts-engine info"'
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          want="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "$TAG" = "$want" ] || { echo "tag $TAG does not match Cargo.toml version $want"; exit 1; }
+          git archive --format=tar.gz -o dist/tts-engine-src.tar.gz HEAD
+          cp install.sh dist/
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "tts-engine $TAG" \
+            --notes "Install: \`curl -fsSL https://huggingface.co/Dhruv2mars/tts-engine/resolve/main/install.sh | sh\` (see README)."

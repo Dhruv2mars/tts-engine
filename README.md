@@ -15,9 +15,26 @@ CPU-only Linux and macOS machines. No Python, PyTorch, ONNX Runtime or GPU.
 
 ## Install
 
-    cargo build --release                # stable Rust (built with 1.93); binary: target/release/tts-engine
-    ./target/release/tts-engine fetch    # downloads 2.6 GB from Hugging Face (pinned revision, sha256-checked),
+Linux (x86_64, aarch64) and macOS (Apple silicon, Intel), no root needed:
+
+    curl -fsSL https://huggingface.co/Dhruv2mars/tts-engine/resolve/main/install.sh | sh
+    tts-engine fetch                     # downloads 2.6 GB from Hugging Face (pinned revision, sha256-checked),
                                          # converts it to ~/.cache/tts-engine/audio8-realistic-air/model.tte (2.9 GB)
+    tts-engine speak "Hello there." -o hello.wav
+
+The script picks the prebuilt binary for the machine (Linux: glibc >= 2.17 build, or the static musl build elsewhere),
+checks its SHA-256 and puts it in `~/.local/bin` (printing the PATH line to add if needed). It downloads from Hugging
+Face, the host `fetch` needs anyway, then from GitHub Releases; when neither has a fitting binary it builds the release
+source with `cargo`. Options are environment variables: `TTS_ENGINE_VERSION=v0.1.0`, `TTS_ENGINE_INSTALL_DIR=...`,
+`TTS_ENGINE_LIBC=musl`, `TTS_ENGINE_FROM_SOURCE=1`. The same script is at
+`https://github.com/Dhruv2mars/tts-engine/releases/latest/download/install.sh`, and the binaries can be downloaded by
+hand from [Hugging Face](https://huggingface.co/Dhruv2mars/tts-engine/tree/main) or
+[GitHub Releases](https://github.com/Dhruv2mars/tts-engine/releases) (`tts-engine-<target>.tar.gz`, `SHA256SUMS`).
+
+From source (stable Rust; built with 1.93):
+
+    cargo install --locked --git https://github.com/Dhruv2mars/tts-engine
+    # or in a checkout: cargo build --release  ->  target/release/tts-engine
 
 Portable Linux binaries from macOS or Linux (`cargo install cargo-zigbuild`, needs zig):
 
@@ -26,6 +43,9 @@ Portable Linux binaries from macOS or Linux (`cargo install cargo-zigbuild`, nee
 
 Model files live in `$TTS_ENGINE_HOME` (default `$XDG_CACHE_HOME/tts-engine` or `~/.cache/tts-engine`). `fetch` needs
 ~5.5 GB free while converting and deletes the downloads afterwards (`--keep-source` keeps them).
+
+Releases: push a `v*` tag matching `Cargo.toml`'s version; CI builds, tests and installs every target, publishes the
+GitHub Release, and `scripts/publish-hf.sh <tag>` copies it to Hugging Face.
 
 ## Use
 
