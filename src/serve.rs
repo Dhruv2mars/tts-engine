@@ -93,7 +93,7 @@ fn wait_connect(mut child: std::process::Child) -> Option<UnixStream> {
     while t.elapsed() < Duration::from_secs(5) {
         if let Some(c) = connect() { return Some(c); }
         if !matches!(child.try_wait(), Ok(None)) { return connect(); }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(10));
     }
     None
 }

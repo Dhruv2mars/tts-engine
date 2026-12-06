@@ -31,23 +31,18 @@ pub fn model_dir() -> PathBuf {
     home().join("audio8-realistic-air")
 }
 
-/// An HTTP agent set up like curl: the scheme's proxy variable first (https_proxy, then all_proxy; SOCKS
-/// proxies are skipped), NO_PROXY honoured, and the CA file in SSL_CERT_FILE trusted on top of the system bundle
+/// An HTTP agent set up like curl: the first usable proxy of https_proxy, then all_proxy (SOCKS skipped: not
+/// built in), with NO_PROXY honoured, and the CA file in SSL_CERT_FILE trusted on top of the system bundle
 /// (sandboxes whose proxy re-signs TLS put their CA there).
 pub fn agent() -> ureq::Agent {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let env = |k: &str| std::env::var(k).ok().or_else(|| std::env::var(k.to_uppercase()).ok()).filter(|v| !v.trim().is_empty());
-    let mut cfg = ureq::Agent::config_builder().proxy(None);
-    let proxy = ["https_proxy", "all_proxy"].iter().filter_map(|k| env(k)).find(|p| !p.to_ascii_lowercase().starts_with("socks"));
-    if let Some(p) = proxy.and_then(|p| ureq::Proxy::new(&p).ok()) {
-        if !env("no_proxy").is_some_and(|n| no_proxy_all(&n)) {
-            cfg = cfg.proxy(Some(p));
-        }
-    }
-    if let Some(f) = env("ssl_cert_file") {
+    let mut cfg = ureq::Agent::config_builder().proxy(env_proxy());
+    if let Some(f) = env_values("ssl_cert_file").next() {
         let mut pem = std::fs::read(&f).unwrap_or_default();
-        pem.extend(std::fs::read("/etc/ssl/certs/ca-certificates.crt").unwrap_or_default());
+        for sys in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"] {
+            if let Ok(b) = std::fs::read(sys) { pem.push(b'\n'); pem.extend(b); break; }
+        }
         let certs: Vec<_> = ureq::tls::parse_pem(&pem).filter_map(|i| match i { Ok(ureq::tls::PemItem::Certificate(c)) => Some(c), _ => None }).collect();
         if !certs.is_empty() {
             cfg = cfg.tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::new_with_certs(&certs)).build());
@@ -56,9 +51,22 @@ pub fn agent() -> ureq::Agent {
     cfg.build().new_agent()
 }
 
-/// Whether NO_PROXY exempts our hosts (huggingface.co, github.com and their CDNs): only "*" does in practice.
-fn no_proxy_all(list: &str) -> bool {
-    list.split(',').any(|e| e.trim() == "*")
+/// Non-empty values of an environment variable, lower-case name first.
+fn env_values(name: &str) -> impl Iterator<Item = String> {
+    [name.to_string(), name.to_uppercase()].into_iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.trim().is_empty())
+}
+
+fn env_proxy() -> Option<ureq::Proxy> {
+    use ureq::ProxyProtocol::{Http, Https};
+    let bypass: Vec<String> = env_values("no_proxy").flat_map(|v| v.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>()).collect();
+    env_values("https_proxy").chain(env_values("all_proxy")).find_map(|p| {
+        let px = ureq::Proxy::new(&p).ok().filter(|px| matches!(px.protocol(), Http | Https))?;
+        let mut b = ureq::Proxy::builder(px.protocol()).host(px.host()).port(px.port());
+        if let Some(u) = px.username() { b = b.username(u); }
+        if let Some(pw) = px.password() { b = b.password(pw); }
+        for n in &bypass { b = b.no_proxy(n); }
+        b.build().ok()
+    })
 }
 
 fn sha256_file(p: &Path) -> Res<String> {
