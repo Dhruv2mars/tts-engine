@@ -37,8 +37,9 @@ pub fn model_dir() -> PathBuf {
 pub fn agent() -> ureq::Agent {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut cfg = ureq::Agent::config_builder().proxy(env_proxy());
-    if let Some(f) = env_values("ssl_cert_file").next() {
+    let env = |k: &str| std::env::var(k).ok();
+    let mut cfg = ureq::Agent::config_builder().proxy(proxy_from(&env));
+    if let Some(f) = values_in(&env, "ssl_cert_file").next() {
         let mut pem = std::fs::read(&f).unwrap_or_default();
         for sys in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"] {
             if let Ok(b) = std::fs::read(sys) { pem.push(b'\n'); pem.extend(b); break; }
@@ -51,14 +52,9 @@ pub fn agent() -> ureq::Agent {
     cfg.build().new_agent()
 }
 
-/// Non-empty values of an environment variable, lower-case name first.
-fn env_values(name: &str) -> impl Iterator<Item = String> {
-    values_in(&|k| std::env::var(k).ok(), name)
-}
-
 /// Non-empty values of a variable read through `var`, lower-case name first.
-fn values_in(var: &dyn Fn(&str) -> Option<String>, name: &str) -> std::vec::IntoIter<String> {
-    [name.to_string(), name.to_uppercase()].iter().filter_map(|k| var(k)).filter(|v| !v.trim().is_empty()).collect::<Vec<_>>().into_iter()
+fn values_in<'a>(var: &'a dyn Fn(&str) -> Option<String>, name: &str) -> impl Iterator<Item = String> + 'a {
+    [name.to_string(), name.to_uppercase()].into_iter().filter_map(move |k| var(&k)).filter(|v| !v.trim().is_empty())
 }
 
 /// Whether a proxy URL's explicit port, if any, is a valid port number.
@@ -68,10 +64,6 @@ fn port_ok(url: &str) -> bool {
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     let tail = host.rsplit_once(']').map_or(host, |(_, t)| t); // after an IPv6 literal
     tail.rsplit_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_ok_and(|n| n > 0))
-}
-
-fn env_proxy() -> Option<ureq::Proxy> {
-    proxy_from(&|k| std::env::var(k).ok())
 }
 
 /// The proxy, with its NO_PROXY list, that the variables read through `var` select.
@@ -207,7 +199,8 @@ mod tests {
 
     type Case = (&'static [(&'static str, &'static str)], &'static str, Option<&'static str>);
 
-    /// Proxy selection and NO_PROXY bypass, matched against curl (cases from the Sol reviews of 0.3.1).
+    /// Proxy selection and NO_PROXY bypass (cases from the Sol reviews of 0.3.1). NO_PROXY follows curl; an unusable
+    /// proxy falls through to the next one, where curl would fail the request.
     #[test]
     fn proxy_routes() {
         const P: &str = "http://proxy.example:3128";
@@ -227,8 +220,9 @@ mod tests {
             // the first non-empty list wins: no_proxy=localhost hides NO_PROXY=*
             (&[("https_proxy", P), ("no_proxy", "localhost"), ("NO_PROXY", "*")], "https://example.com/", VIA_P),
             (&[("https_proxy", P), ("NO_PROXY", "*")], "https://example.com/", None),
-            // an empty or unusable proxy falls through to the next one
+            // an empty variable is skipped
             (&[("https_proxy", ""), ("HTTPS_PROXY", P)], "https://example.com/", VIA_P),
+            // an invalid proxy falls through to the next one (ours: curl fails the request)
             (&[("HTTPS_PROXY", "invalid://proxy.example"), ("ALL_PROXY", "http://all.example:8080")], "https://example.com/", VIA_ALL),
             (&[("HTTPS_PROXY", "http://proxy.example:65536"), ("ALL_PROXY", "http://all.example:8080")], "https://example.com/", VIA_ALL),
             (&[("HTTPS_PROXY", "http://proxy.example:65536?tag=@foo"), ("ALL_PROXY", "http://all.example:8080")], "https://example.com/", VIA_ALL),
@@ -238,6 +232,6 @@ mod tests {
             .filter(|(_, _, want, got)| got.as_deref() != **want)
             .map(|(env, url, want, got)| format!("{env:?} {url}: want {want:?}, got {got:?}"))
             .collect();
-        assert!(bad.is_empty(), "{} route(s) differ from curl:\n{}", bad.len(), bad.join("\n"));
+        assert!(bad.is_empty(), "{} route(s) differ from the expected ones:\n{}", bad.len(), bad.join("\n"));
     }
 }
