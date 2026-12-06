@@ -66,5 +66,5 @@ Done = measured gains on both machines, parity checks unchanged (logits/greedy, 
 - [x] README: new numbers, env switches, recipes
 - [x] Kit3 on the EPYC (pin fix, x86-64-v3/v4/znver4 builds): pinning works (no more one-core collapse); CPU builds
   within noise of generic (story RTF 0.97-1.05), so one generic binary; defaults give story RTF 0.99 and 1.05 (two runs), short 1.15
-- [ ] Release v0.2.0 (GitHub Release + Hugging Face; tagged after this trail merges), installed on the EPYC with the one-liner
+- [x] Release v0.2.0 (GitHub Release + Hugging Face), installed on the EPYC with the one-liner (tts-engine 0.2.0, AVX-512, bench RTF 1.21, default-settings story RTF 1.19)
 - Ideas: avx512_bf16 dot products (vdpbf16ps) for generation, bf16 codec GEMMs, CPU-tier builds picked by install.sh
