@@ -17,6 +17,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
+  COPYFILE_DISABLE: 1   # no macOS xattr headers in the tarballs
 
 jobs:
   build:
@@ -68,7 +69,7 @@ jobs:
             tar -czf "dist/tts-engine-$base.tar.gz" -C "$stage" tts-engine LICENSE README.md
           done
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.name }}
           path: dist/
@@ -93,7 +94,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
@@ -126,7 +127,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
