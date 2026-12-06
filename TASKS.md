@@ -101,4 +101,6 @@ replacing itself from a published release and finishing the command, on macOS an
 - [x] 0.3.2 reviewed (sol-loop, 2 rounds: approved), merged (trail #113), released; on Madhav's machine: tts-engine update
   through his proxy ok in 4.4 s (updated false, 0.3.2), speak 2.6 s wall
 - [x] 0.3.3: update check once a day by default (owner: releases are rare); TTE_UPDATE_MINUTES still overrides
+- [x] Table test for proxy selection + NO_PROXY bypass (`fetch::tests::proxy_routes`): every Sol case from the 0.3.1
+  reviews fails on the code it was reported against (8d5573a: 8 routes, 5ae6209: 5, pre-#111 5bec532: 2), passes now
 - [ ] 0.3.3 released; Madhav's 0.3.2 picks it up by itself on a normal command (end-to-end proof of self-update)
