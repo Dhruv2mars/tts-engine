@@ -46,7 +46,12 @@ published release, and CI proves every target installs.
 - [x] install.sh: target detection (glibc >= 2.17 -> gnu, else musl), SHA-256 check, HF then GitHub, cargo fallback
 - [x] CI workflow: test + build 6 targets, install.sh on Ubuntu x64/arm64, macOS, bare Debian and Alpine; v* tag -> GitHub Release
 - [x] scripts/publish-hf.sh: copy a release to huggingface.co/Dhruv2mars/tts-engine; README Install
-- [ ] Local proof: install.sh from local files in fresh debian/alpine containers (amd64 + arm64), macOS clean HOME
-- [ ] GitHub mirror (github-mirror skill): repo, settings, enroll, first mirror, gate
-- [ ] Trail reviewed (sol-loop) and merged; tag v0.1.0; release built; published to HF
-- [ ] End-to-end proof from the published URLs in a fresh container (install, fetch, speak)
+- [x] Local proof: install.sh from local files in fresh debian/alpine containers (amd64 + arm64), macOS clean HOME,
+  broken first mirror skipped, cargo source fallback
+- [x] GitHub mirror (github-mirror skill): Entire repo made public (Dhruv approved), github.com/Dhruv2mars/tts-engine,
+  settings, enrolled, gate on (failing trail #100 blocked, #99 merged through it)
+- [x] Trail #98 reviewed (sol-loop, 4 rounds, GPT-6.2 Sol: approved) and merged; v0.1.0 released on GitHub and HF
+- [x] End-to-end from the published URLs: fresh Debian arm64, non-root: HF one-liner, fetch (233 s), speak (3.1 s of
+  44.1 kHz audio, RTF 1.8 under Docker on M1); Debian amd64 via HF main and the v0.1.0 tag; macOS via GitHub
+  Releases; `cargo install --git` from GitHub
+- Not verified: Madhav's own proxy (HF is the host his model downloads already use; GitHub reachability unknown)
