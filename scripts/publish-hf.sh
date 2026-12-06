@@ -29,7 +29,8 @@ EOF
 
 hf repos create "$hf_repo" --no-private --exist-ok >/dev/null
 hf upload "$hf_repo" "$tmp" . --commit-message "tts-engine $tag"
-if curl -fsS "https://huggingface.co/api/models/$hf_repo/refs" | jq -e --arg t "$tag" '.tags[] | select(.name == $t)' >/dev/null; then
+refs=$(curl -fsS "https://huggingface.co/api/models/$hf_repo/refs")   # set -e: a failed request stops here
+if printf '%s' "$refs" | jq -e --arg t "$tag" 'any(.tags[]; .name == $t)' >/dev/null; then
   echo "tag $tag already on $hf_repo; left as is (delete it first to move it)"
 else
   hf repos tag create "$hf_repo" "$tag" -m "tts-engine $tag"
