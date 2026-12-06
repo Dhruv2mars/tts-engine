@@ -81,7 +81,11 @@ pub fn matvec_bf16(w: &[u16], cols: usize, rows: std::ops::Range<usize>, x: &[f3
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => unsafe { neon::matvec_bf16(base, cols, x, out) },
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 | Isa::Avx512 => unsafe { avx2::matvec_bf16(base, cols, x, out) },
+        Isa::Avx2 | Isa::Avx512 => unsafe {
+            let mut xp = Vec::new();
+            prep(prep_kind(false), &x[..cols], cols, &mut xp);
+            matvec_bf16_n(w, cols, rows, &xp, 1, out.as_mut_ptr(), 0)
+        },
         _ => {
             for (r, o) in out.iter_mut().enumerate() {
                 let row = &base[r * cols..(r + 1) * cols];
@@ -105,7 +109,11 @@ pub fn matvec_q8(q: &[i8], s: &[f32], cols: usize, rows: std::ops::Range<usize>,
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => unsafe { neon::matvec_q8(qb, sb, cols, x, out) },
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 | Isa::Avx512 => unsafe { avx2::matvec_q8(qb, sb, cols, x, out) },
+        Isa::Avx2 | Isa::Avx512 => unsafe {
+            let mut xp = Vec::new();
+            prep(prep_kind(true), &x[..cols], cols, &mut xp);
+            matvec_q8_n(q, s, cols, rows, &xp, 1, out.as_mut_ptr(), 0)
+        },
         _ => {
             for (r, o) in out.iter_mut().enumerate() {
                 let mut acc = 0f32;
@@ -807,113 +815,6 @@ mod avx2 {
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         let s = _mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s));
         _mm_cvtss_f32(s)
-    }
-
-    #[inline(always)]
-    unsafe fn widen(p: *const u16) -> __m256 {
-        _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(_mm_loadu_si128(p as *const __m128i))))
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn matvec_bf16(w: &[u16], cols: usize, x: &[f32], out: &mut [f32]) {
-        let rows = out.len();
-        let xp = x.as_ptr();
-        let mut r = 0;
-        while r + 4 <= rows {
-            let p0 = w.as_ptr().add(r * cols);
-            let p1 = p0.add(cols);
-            let p2 = p1.add(cols);
-            let p3 = p2.add(cols);
-            let z = _mm256_setzero_ps();
-            let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
-            let (mut b0, mut b1, mut b2, mut b3) = (z, z, z, z);
-            let mut i = 0;
-            while i < cols {
-                let x0 = _mm256_loadu_ps(xp.add(i));
-                let x1 = _mm256_loadu_ps(xp.add(i + 8));
-                a0 = _mm256_fmadd_ps(widen(p0.add(i)), x0, a0);
-                b0 = _mm256_fmadd_ps(widen(p0.add(i + 8)), x1, b0);
-                a1 = _mm256_fmadd_ps(widen(p1.add(i)), x0, a1);
-                b1 = _mm256_fmadd_ps(widen(p1.add(i + 8)), x1, b1);
-                a2 = _mm256_fmadd_ps(widen(p2.add(i)), x0, a2);
-                b2 = _mm256_fmadd_ps(widen(p2.add(i + 8)), x1, b2);
-                a3 = _mm256_fmadd_ps(widen(p3.add(i)), x0, a3);
-                b3 = _mm256_fmadd_ps(widen(p3.add(i + 8)), x1, b3);
-                i += 16;
-            }
-            out[r] = hsum(_mm256_add_ps(a0, b0));
-            out[r + 1] = hsum(_mm256_add_ps(a1, b1));
-            out[r + 2] = hsum(_mm256_add_ps(a2, b2));
-            out[r + 3] = hsum(_mm256_add_ps(a3, b3));
-            r += 4;
-        }
-        while r < rows {
-            let p0 = w.as_ptr().add(r * cols);
-            let mut a = _mm256_setzero_ps();
-            let mut i = 0;
-            while i < cols {
-                a = _mm256_fmadd_ps(widen(p0.add(i)), _mm256_loadu_ps(xp.add(i)), a);
-                i += 8;
-            }
-            out[r] = hsum(a);
-            r += 1;
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn q8x8(p: *const i8) -> __m256 {
-        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p as *const __m128i)))
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn matvec_q8(q: &[i8], s: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
-        let g = cols / super::Q8_GROUP;
-        let xp = x.as_ptr();
-        let rows = out.len();
-        let mut r0 = 0;
-        while r0 + 4 <= rows {
-            let z = _mm256_setzero_ps();
-            let mut acc = [z; 4];
-            for gi in 0..g {
-                let base = gi * super::Q8_GROUP;
-                let mut a = [z; 4];
-                let mut i = 0;
-                while i < super::Q8_GROUP {
-                    let x0 = _mm256_loadu_ps(xp.add(base + i));
-                    let x1 = _mm256_loadu_ps(xp.add(base + i + 8));
-                    for k in 0..4 {
-                        let p = q.as_ptr().add((r0 + k) * cols + base + i);
-                        a[k] = _mm256_fmadd_ps(q8x8(p), x0, a[k]);
-                        a[k] = _mm256_fmadd_ps(q8x8(p.add(8)), x1, a[k]);
-                    }
-                    i += 16;
-                }
-                for k in 0..4 {
-                    acc[k] = _mm256_fmadd_ps(a[k], _mm256_set1_ps(*s.get_unchecked((r0 + k) * g + gi)), acc[k]);
-                }
-            }
-            for k in 0..4 {
-                out[r0 + k] = hsum(acc[k]);
-            }
-            r0 += 4;
-        }
-        for r in r0..rows {
-            let p = q.as_ptr().add(r * cols);
-            let mut acc = _mm256_setzero_ps();
-            for gi in 0..g {
-                let base = gi * super::Q8_GROUP;
-                let mut a = _mm256_setzero_ps();
-                let mut b = _mm256_setzero_ps();
-                let mut i = 0;
-                while i < super::Q8_GROUP {
-                    a = _mm256_fmadd_ps(q8x8(p.add(base + i)), _mm256_loadu_ps(xp.add(base + i)), a);
-                    b = _mm256_fmadd_ps(q8x8(p.add(base + i + 8)), _mm256_loadu_ps(xp.add(base + i + 8)), b);
-                    i += 16;
-                }
-                acc = _mm256_fmadd_ps(_mm256_add_ps(a, b), _mm256_set1_ps(*s.get_unchecked(r * g + gi)), acc);
-            }
-            out[r] = hsum(acc);
-        }
     }
 
     #[target_feature(enable = "avx2,fma")]

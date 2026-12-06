@@ -116,7 +116,7 @@ Reference: the official PyTorch implementation (transformers 4.57.3, torch 2.8.0
 | x86 AVX2 kernels (static musl build under `qemu-x86_64 -cpu max`) | same logits (max diff 6.6e-4), greedy 149/149 identical, codec 116.5 dB SNR |
 | x86 AVX-512 and AVX2 multi-vector kernels on a 9-vCPU EPYC | unit tests vs f64 reference pass on both tiers |
 | batched generation (`--batch`) | each chunk keeps its own seed-derived RNG and cache; single-chunk output is bit-identical to unbatched |
-| codec decode of those codes | 103.6 dB SNR vs PyTorch with Winograd F(4,7) convolutions (116.6 dB direct, `TTE_WINOGRAD=0`); streaming == one-shot |
+| codec decode of those codes | 103.6 dB SNR vs PyTorch with Winograd F(4,7) convolutions (116.6 dB direct, `TTE_WINOGRAD=0`); streamed decode within 3e-5 of one-shot |
 | codec encode (voice cloning) | 1490/1490 codes identical |
 | whisper-small round trip | English (plain, cloned voice, 35 s two-chunk story), French and Hindi transcribe correctly |
 

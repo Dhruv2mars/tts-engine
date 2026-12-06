@@ -357,6 +357,7 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
     let mut gen_ms = 0f64;
     let mut unfinished = 0;
     const STREAM: usize = 8;
+    const RELEASE: usize = 64;
 
     // the codec runs on its own thread group, overlapping generation (or inline when codec_threads == 0)
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Frame>>(16); // backpressure when the codec falls behind
@@ -443,7 +444,10 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
                             next += 1;
                             if next < n { pending.append(&mut held[next]); }
                         }
-                        if !pending.is_empty() { return deliver(std::mem::take(&mut pending), inline); }
+                        // in bounded messages: the codec decodes a whole message before writing any of it
+                        for part in std::mem::take(&mut pending).chunks(RELEASE) {
+                            if !deliver(part.to_vec(), inline) { return false; }
+                        }
                     }
                 }
                 true

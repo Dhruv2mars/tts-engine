@@ -112,7 +112,6 @@ pub struct Stats {
     pub prefill_ms: f64,
     pub frames: usize,
     pub decode_ms: f64,
-    pub finished: bool,
 }
 
 /// One utterance to generate.
@@ -235,7 +234,7 @@ pub fn generate_many(
                     let job = l.job;
                     results[job] = (l.frames, finished);
                     if !on_event(job, Event::Done { finished }) {
-                        return Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms, finished: false }));
+                        return Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms }));
                     }
                 }
             }
@@ -274,7 +273,7 @@ pub fn generate_many(
             l.frames.push(frames[b]);
             total_frames += 1;
             if !on_event(l.job, Event::Frame(&frames[b])) {
-                return Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms, finished: false }));
+                return Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms }));
             }
             cols[b][0] = l.semantic;
             for i in 0..NCB {
@@ -293,25 +292,7 @@ pub fn generate_many(
             l.fast_in.copy_from_slice(&fast_in[b * DIM..(b + 1) * DIM]);
         }
     }
-    let all_done = results.iter().all(|r| r.1);
-    Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms, finished: all_done }))
-}
-
-/// Generates frames after `prompt` (a single job). `on_frame` sees each new frame; returning
-/// false stops early.
-pub fn generate(
-    model: &mut Model,
-    pool: &Pool,
-    prompt: &[Column],
-    max_frames: usize,
-    s: &Sampling,
-    rng: &mut Rng,
-    mut on_frame: impl FnMut(&Frame) -> bool,
-) -> Res<(Vec<Frame>, Stats)> {
-    let job = Job { prompt: prompt.to_vec(), max_frames, rng: std::mem::replace(rng, Rng::new(0)) };
-    let (mut r, st) = generate_many(model, pool, vec![job], 1, s, |_, e| match e { Event::Frame(f) => on_frame(f), Event::Done { .. } => true })?;
-    let (frames, finished) = r.pop().unwrap();
-    Ok((frames, Stats { finished, ..st }))
+    Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms }))
 }
 
 // ------------------------------------------------------------------ prompts

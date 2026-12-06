@@ -58,6 +58,8 @@ fn dev_bench(args: &[String]) -> Res<()> {
     let all: Vec<&[u16]> = (0..24).map(|i| s.bf16(&format!("layers.{i}.feed_forward.w1.weight")).unwrap()).collect();
     let _ = w;
     let x = vec![1f32; model::DIM];
+    let mut xp = Vec::new();
+    kernels::prep(kernels::prep_kind(false), &x, model::DIM, &mut xp);
     let mut outv = vec![0f32; model::FFN];
     let t = std::time::Instant::now();
     let reps = 5;
@@ -66,7 +68,7 @@ fn dev_bench(args: &[String]) -> Res<()> {
             let o = pool::SyncPtr::new(&mut outv);
             pool.run(|t, n| {
                 let r = pool::split(model::FFN, t, n, 4);
-                kernels::matvec_bf16(wm, model::DIM, r.clone(), &x, unsafe { o.slice(r) });
+                unsafe { kernels::matvec_bf16_n(wm, model::DIM, r.clone(), &xp, 1, o.ptr().add(r.start), 0) };
             });
         }
     }
@@ -194,11 +196,12 @@ fn dev_parity_ar(args: &[String]) -> Res<()> {
     println!("codebook logits: max|diff| {fast_max:.5}, argmax agree {fast_agree}/{fast_n}");
     println!("prefill {:.0} ms; {:.1} ms/frame ({:.2}x realtime for AR alone)", pre.as_secs_f64() * 1e3, dec.as_secs_f64() * 1e3 / nf as f64, (dec.as_secs_f64() / nf as f64) / (2048.0 / 44100.0));
     // greedy generation from the same prompt must reproduce the reference codes
-    let mut rng = generate::Rng::new(0);
     let sm = generate::Sampling { greedy: true, ..Default::default() };
-    let (frames, stats) = generate::generate(&mut m, &pool, &prompt, nf + 5, &sm, &mut rng, |_| true)?;
+    let job = generate::Job { prompt: prompt.clone(), max_frames: nf + 5, rng: generate::Rng::new(0) };
+    let (mut res, stats) = generate::generate_many(&m, &pool, vec![job], 1, &sm, |_, _| true)?;
+    let (frames, finished) = res.pop().ok_or("no result")?;
     let same = frames.iter().take(nf).enumerate().take_while(|(j, f)| (0..10).all(|p| f[p] as f64 == cv[p * nf + j])).count();
-    println!("greedy: {} frames (ref {nf}), identical prefix {same}, finished {}, {:.1} ms/frame", frames.len(), stats.finished, stats.decode_ms / stats.frames.max(1) as f64);
+    println!("greedy: {} frames (ref {nf}), identical prefix {same}, finished {}, {:.1} ms/frame", frames.len(), finished, stats.decode_ms / stats.frames.max(1) as f64);
     Ok(())
 }
 

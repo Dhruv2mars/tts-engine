@@ -76,12 +76,17 @@ struct Layer<'a> {
 impl<'a> Layer<'a> {
     fn load(s: &'a Store, p: &str, q8: bool) -> Res<Layer<'a>> {
         let b = format!("{p}.attention.wqkv.bias");
+        let (w1, w3) = (Mat::load(s, &format!("{p}.feed_forward.w1.weight"), q8)?, Mat::load(s, &format!("{p}.feed_forward.w3.weight"), q8)?);
+        // the gate and up projections share one prepared input
+        if matches!(w1, Mat::Q8(..)) != matches!(w3, Mat::Q8(..)) {
+            return Err(format!("{p}: w1 and w3 are stored in different precisions; re-run tts-engine fetch"));
+        }
         Ok(Layer {
             wqkv: Mat::load(s, &format!("{p}.attention.wqkv.weight"), q8)?,
             bqkv: if s.has(&b) { Some(s.vec_f32(&b)?) } else { None },
             wo: Mat::load(s, &format!("{p}.attention.wo.weight"), q8)?,
-            w1: Mat::load(s, &format!("{p}.feed_forward.w1.weight"), q8)?,
-            w3: Mat::load(s, &format!("{p}.feed_forward.w3.weight"), q8)?,
+            w1,
+            w3,
             w2: Mat::load(s, &format!("{p}.feed_forward.w2.weight"), q8)?,
             attn_norm: s.vec_f32(&format!("{p}.attention_norm.weight"))?,
             ffn_norm: s.vec_f32(&format!("{p}.ffn_norm.weight"))?,
