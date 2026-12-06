@@ -70,12 +70,10 @@ pub fn check(force: bool) -> Res<Option<(String, PathBuf)>> {
         return Ok(None);
     }
     if let Some(d) = st.parent() { let _ = std::fs::create_dir_all(d); }
-    // one updater at a time: automatic checks skip while another runs (the next check catches up), an
-    // explicit `update` waits for it
+    // one updater at a time: automatic checks skip while another runs (the next check catches up)
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(st.with_file_name("update.lock")).map_err(|e| e.to_string())?;
-    let mode = if force { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
-    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), mode) } != 0 {
-        return Ok(None);
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return if force { Err("another tts-engine is updating right now; run tts-engine update again in a moment".into()) } else { Ok(None) };
     }
     if !force && std::fs::metadata(&st).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < INTERVAL) {
         return Ok(None); // checked by the updater that held the lock
