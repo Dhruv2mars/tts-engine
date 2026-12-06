@@ -27,9 +27,14 @@ fn threads_default() -> usize {
 }
 
 fn dev_bench(args: &[String]) -> Res<()> {
-    let s = store::Store::open(Path::new(args.first().ok_or("dev-bench <model.tte> [--q8]")?))?;
+    let mut s = store::Store::open(Path::new(args.first().ok_or("dev-bench <model.tte> [--q8]")?))?;
     let q8 = args.iter().any(|a| a == "--q8");
-    let pool = pool::Pool::new(threads_default());
+    let pool = pool::Pool::new_at(threads_default(), std::env::var_os("TTE_PIN").map(|_| 0));
+    if std::env::var_os("TTE_HUGEPAGES").is_some() {
+        let n = s.make_resident(&pool, |n| cli::ar_tensor(n, q8))?;
+        println!("resident {} MB", n >> 20);
+    }
+    let s = s;
     let mut m = model::Model::load(&s, q8)?;
     let mut logits = vec![0f32; model::SEM_N + 1];
     let mut fast_in = vec![0f32; model::DIM];

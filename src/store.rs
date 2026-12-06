@@ -44,6 +44,9 @@ pub struct Store {
     pub tensors: BTreeMap<String, Meta>,
     #[allow(dead_code)]
     pub meta: Value,
+    file: File,
+    /// Tensors copied into anonymous (huge-page) memory by `make_resident`: memory, base, offsets.
+    resident: Option<(memmap2::MmapMut, usize, BTreeMap<String, usize>)>,
 }
 
 const MAGIC: &[u8; 4] = b"TTE1";
@@ -76,7 +79,7 @@ impl Store {
             }
             tensors.insert(k.clone(), Meta { dtype, shape, offset, nbytes });
         }
-        Ok(Store { map, data, tensors, meta: header["meta"].clone() })
+        Ok(Store { map, data, tensors, meta: header["meta"].clone(), file: f, resident: None })
     }
 
     /// Faults in (and starts readahead for) the pages of every tensor `want` selects, in parallel,
@@ -84,7 +87,7 @@ impl Store {
     /// embedding, the encoder, the other precision) are never read.
     pub fn prefault(&self, pool: &crate::pool::Pool, want: impl Fn(&str) -> bool) {
         let mut ranges: Vec<(usize, usize)> = self.tensors.iter()
-            .filter(|(n, _)| want(n))
+            .filter(|(n, _)| want(n) && !self.resident.as_ref().is_some_and(|r| r.2.contains_key(*n)))
             .map(|(_, m)| (self.data + m.offset, m.nbytes))
             .collect();
         ranges.sort();
@@ -115,6 +118,50 @@ impl Store {
         });
     }
 
+    /// Copies the tensors `want` selects into 2 MiB-aligned anonymous memory advised for
+    /// transparent huge pages (Linux), so streaming them per frame needs ~500x fewer TLB entries
+    /// and the hardware prefetcher is not stopped at every 4 KiB page. Returns the bytes copied.
+    pub fn make_resident(&mut self, pool: &crate::pool::Pool, want: impl Fn(&str) -> bool) -> Res<usize> {
+        const HUGE: usize = 2 << 20;
+        let mut idx = BTreeMap::new();
+        let mut jobs = Vec::new(); // (file offset, resident offset, len)
+        let mut total = 0usize;
+        for (n, m) in self.tensors.iter().filter(|(n, _)| want(n)) {
+            idx.insert(n.clone(), total);
+            jobs.push((self.data + m.offset, total, m.nbytes));
+            total = (total + m.nbytes).div_ceil(64) * 64;
+        }
+        let mut mem = memmap2::MmapMut::map_anon(total + HUGE).map_err(|e| e.to_string())?;
+        let base = (HUGE - mem.as_ptr() as usize % HUGE) % HUGE;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::madvise(mem.as_mut_ptr().add(base) as *mut libc::c_void, total, libc::MADV_HUGEPAGE);
+        }
+        // read with pread (not through the mapping) so the file pages never count in our RSS
+        let dst = crate::pool::SyncPtr(unsafe { mem.as_mut_ptr().add(base) });
+        let (jobs_ref, file) = (&jobs, &self.file);
+        let err = std::sync::Mutex::new(None);
+        pool.run(|t, n| {
+            use std::os::unix::fs::FileExt;
+            // each thread reads an equal byte share of the concatenated tensors
+            let (lo, hi) = (total * t / n, total * (t + 1) / n);
+            for &(s, d, len) in jobs_ref {
+                let (a, b) = (d.max(lo), (d + len).min(hi));
+                if a < b {
+                    let buf = unsafe { dst.slice(a..b) };
+                    if let Err(e) = file.read_exact_at(buf, (s + a - d) as u64) {
+                        *err.lock().unwrap() = Some(e.to_string());
+                    }
+                }
+            }
+        });
+        if let Some(e) = err.into_inner().unwrap() {
+            return Err(e);
+        }
+        self.resident = Some((mem, base, idx));
+        Ok(total)
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
@@ -127,6 +174,11 @@ impl Store {
         let m = self.meta_of(name)?;
         if m.dtype != dt {
             return Err(format!("{name}: expected {:?}, file has {:?}", dt, m.dtype));
+        }
+        if let Some((mem, base, idx)) = &self.resident {
+            if let Some(&o) = idx.get(name) {
+                return Ok(&mem[base + o..base + o + m.nbytes]);
+            }
         }
         let s = self.data + m.offset;
         Ok(&self.map[s..s + m.nbytes])

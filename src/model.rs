@@ -144,14 +144,46 @@ pub struct Model<'a> {
     fast_out: Mat<'a>,
     rope_slow: Vec<f32>,
     rope_fast: Vec<f32>,
+    /// the sequence behind the single-stream API (reset / prefill / step / fast_step)
+    seq: Seq,
+}
+
+/// One sequence's state: slow and fast KV caches and the next slow position.
+pub struct Seq {
     slow_kv: Vec<Kv>,
     fast_kv: Vec<Kv>,
     pub pos: usize,
-    // scratch
+}
+
+impl Seq {
+    pub fn new(capacity: usize) -> Seq {
+        let cap = capacity.clamp(1, MAX_SEQ);
+        Seq { slow_kv: (0..24).map(|_| Kv::new(cap)).collect(), fast_kv: (0..4).map(|_| Kv::new(NCB)).collect(), pos: 0 }
+    }
+    /// Starts this sequence from the first `n` positions of `src` (a shared prompt prefix).
+    pub fn copy_prefix(&mut self, src: &Seq, n: usize) {
+        for (d, s) in self.slow_kv.iter_mut().zip(&src.slow_kv) {
+            for h in 0..KV_HEADS {
+                let (a, b) = (d.at(h, 0), s.at(h, 0));
+                d.k[a..a + n * HD].copy_from_slice(&s.k[b..b + n * HD]);
+                d.v[a..a + n * HD].copy_from_slice(&s.v[b..b + n * HD]);
+            }
+        }
+        self.pos = n;
+    }
+}
+
+/// Per-call scratch for `nb` sequences.
+struct Scratch {
     h: Vec<f32>,
     qkv: Vec<f32>,
     att: Vec<f32>,
     g: Vec<f32>,
+}
+impl Scratch {
+    fn new(nb: usize) -> Scratch {
+        Scratch { h: vec![0.0; nb * DIM], qkv: vec![0.0; nb * QKV], att: vec![0.0; nb * DIM], g: vec![0.0; nb * 2 * FFN] }
+    }
 }
 
 /// One prompt / input position: the text-or-semantic token and the 10 codebook codes.
@@ -173,22 +205,15 @@ impl<'a> Model<'a> {
             fast_out: Mat::load(s, "fast_output.weight", q8)?,
             rope_slow: rope_table(MAX_SEQ),
             rope_fast: rope_table(NCB),
-            slow_kv: Vec::new(),
-            fast_kv: (0..4).map(|_| Kv::new(NCB)).collect(),
-            pos: 0,
-            h: vec![0.0; DIM],
-            qkv: vec![0.0; QKV],
-            att: vec![0.0; DIM],
-            g: vec![0.0; 2 * FFN],
+            seq: Seq::new(1),
         })
     }
 
     pub fn reset(&mut self, capacity: usize) {
-        let cap = capacity.min(MAX_SEQ);
-        if self.slow_kv.first().map(|kv| kv.cap) != Some(cap) {
-            self.slow_kv = (0..24).map(|_| Kv::new(cap)).collect();
+        if self.seq.slow_kv[0].cap != capacity.clamp(1, MAX_SEQ) {
+            self.seq = Seq::new(capacity);
         }
-        self.pos = 0;
+        self.seq.pos = 0;
     }
 
     fn embed(&self, col: &Column, out: &mut [f32]) {
@@ -208,53 +233,64 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// One transformer layer for one token at cache index `p` (decode path, weights streamed once).
-    fn layer_step(pool: &Pool, l: &Layer, kv: &mut Kv, rope: &[f32], p: usize, x: &mut [f32], h: &mut [f32], qkv: &mut [f32], att: &mut [f32], g: &mut [f32]) {
-        Self::layer_step_ex(pool, l, kv, rope, p, x, h, qkv, att, g, false)
-    }
-
+    /// One transformer layer for `nb` sequences, one token each (sequence b at cache index ps[b]).
+    /// Each worker takes a ~32 KiB tile of weight rows and applies it to every sequence while it
+    /// is in cache, so the weights cross DRAM once per step however many sequences run. With one
+    /// sequence this is exactly the single-token decode path.
     #[allow(clippy::too_many_arguments)]
-    fn layer_step_ex(pool: &Pool, l: &Layer, kv: &mut Kv, rope: &[f32], p: usize, x: &mut [f32], h: &mut [f32], qkv: &mut [f32], att: &mut [f32], g: &mut [f32], kv_only: bool) {
-        k::rmsnorm(x, &l.attn_norm, EPS, h);
+    fn layer_batch(pool: &Pool, l: &Layer, kvs: &mut [&mut Kv], rope: &[f32], ps: &[usize], x: &mut [f32], s: &mut Scratch, kv_only: bool) {
+        let nb = ps.len();
+        for b in 0..nb {
+            k::rmsnorm(&x[b * DIM..(b + 1) * DIM], &l.attn_norm, EPS, &mut s.h[b * DIM..(b + 1) * DIM]);
+        }
         {
-            let o = SyncPtr::new(qkv);
-            let h = &*h;
+            let o = SyncPtr::new(&mut s.qkv);
+            let h = &s.h;
             pool.run_rows(QKV, chunk_rows(DIM), |r| {
-                let out = unsafe { o.slice(r.clone()) };
-                l.wqkv.matvec(DIM, r.clone(), h, out);
-                if let Some(b) = &l.bqkv {
-                    for (v, bb) in out.iter_mut().zip(&b[r]) { *v += bb; }
+                for b in 0..nb {
+                    let out = unsafe { o.slice(b * QKV + r.start..b * QKV + r.end) };
+                    l.wqkv.matvec(DIM, r.clone(), &h[b * DIM..(b + 1) * DIM], out);
+                    if let Some(bias) = &l.bqkv {
+                        for (v, bb) in out.iter_mut().zip(&bias[r.clone()]) { *v += bb; }
+                    }
                 }
             });
         }
-        let rp = &rope[p * HD..(p + 1) * HD];
-        for hh in 0..HEADS + KV_HEADS {
-            apply_rope(&mut qkv[hh * HD..(hh + 1) * HD], rp);
-        }
-        for kh in 0..KV_HEADS {
-            let a = kv.at(kh, p);
-            kv.k[a..a + HD].copy_from_slice(&qkv[(HEADS + kh) * HD..(HEADS + kh + 1) * HD]);
-            kv.v[a..a + HD].copy_from_slice(&qkv[(HEADS + KV_HEADS + kh) * HD..(HEADS + KV_HEADS + kh + 1) * HD]);
+        for b in 0..nb {
+            let p = ps[b];
+            let qkv = &mut s.qkv[b * QKV..(b + 1) * QKV];
+            let rp = &rope[p * HD..(p + 1) * HD];
+            for hh in 0..HEADS + KV_HEADS {
+                apply_rope(&mut qkv[hh * HD..(hh + 1) * HD], rp);
+            }
+            let kv = &mut *kvs[b];
+            for kh in 0..KV_HEADS {
+                let a = kv.at(kh, p);
+                kv.k[a..a + HD].copy_from_slice(&qkv[(HEADS + kh) * HD..(HEADS + kh + 1) * HD]);
+                kv.v[a..a + HD].copy_from_slice(&qkv[(HEADS + KV_HEADS + kh) * HD..(HEADS + KV_HEADS + kh + 1) * HD]);
+            }
         }
         if kv_only {
             return;
         }
         {
-            let o = SyncPtr::new(att);
-            let kv = &*kv;
-            let qkv = &*qkv;
+            let o = SyncPtr::new(&mut s.att);
+            let kvs: Vec<&Kv> = kvs.iter().map(|k| &**k).collect();
+            let qkv = &s.qkv;
             pool.run(|t, n| {
                 let mut buf = [0f32; MAX_SEQ];
-                let sc = &mut buf[..p + 1];
-                for hh in split(HEADS, t, n, 1) {
+                for job in split(HEADS * nb, t, n, 1) {
+                    let (b, hh) = (job / HEADS, job % HEADS);
+                    let (kv, p) = (kvs[b], ps[b]);
+                    let sc = &mut buf[..p + 1];
                     let kh = hh / (HEADS / KV_HEADS);
-                    let q = &qkv[hh * HD..(hh + 1) * HD];
-                    for (j, s) in sc.iter_mut().enumerate() {
+                    let q = &qkv[b * QKV + hh * HD..b * QKV + (hh + 1) * HD];
+                    for (j, sv) in sc.iter_mut().enumerate() {
                         let a = kv.at(kh, j);
-                        *s = k::dot(q, &kv.k[a..a + HD]) * 0.125;
+                        *sv = k::dot(q, &kv.k[a..a + HD]) * 0.125;
                     }
                     k::softmax_inplace(sc);
-                    let out = unsafe { o.slice(hh * HD..(hh + 1) * HD) };
+                    let out = unsafe { o.slice(b * DIM + hh * HD..b * DIM + (hh + 1) * HD) };
                     out.fill(0.0);
                     for (j, &w) in sc.iter().enumerate() {
                         let a = kv.at(kh, j);
@@ -265,67 +301,133 @@ impl<'a> Model<'a> {
         }
         {
             let xo = SyncPtr::new(x);
-            let att = &*att;
+            let att = &s.att;
             pool.run_rows(DIM, chunk_rows(DIM), |r| {
                 let mut tmp = [0f32; DIM];
                 let tmp = &mut tmp[..r.len()];
-                l.wo.matvec(DIM, r.clone(), att, tmp);
-                let xs = unsafe { xo.slice(r) };
-                for (a, b) in xs.iter_mut().zip(tmp.iter()) { *a += b; }
+                for b in 0..nb {
+                    l.wo.matvec(DIM, r.clone(), &att[b * DIM..(b + 1) * DIM], tmp);
+                    let xs = unsafe { xo.slice(b * DIM + r.start..b * DIM + r.end) };
+                    for (a, v) in xs.iter_mut().zip(tmp.iter()) { *a += v; }
+                }
             });
         }
-        k::rmsnorm(x, &l.ffn_norm, EPS, h);
+        for b in 0..nb {
+            k::rmsnorm(&x[b * DIM..(b + 1) * DIM], &l.ffn_norm, EPS, &mut s.h[b * DIM..(b + 1) * DIM]);
+        }
         {
-            let go = SyncPtr::new(g);
-            let h = &*h;
+            let go = SyncPtr::new(&mut s.g);
+            let h = &s.h;
             pool.run_rows(FFN, chunk_rows(2 * DIM), |r| {
-                let a = unsafe { go.slice(r.clone()) };
-                let b = unsafe { go.slice(FFN + r.start..FFN + r.end) };
-                l.w1.matvec(DIM, r.clone(), h, a);
-                l.w3.matvec(DIM, r, h, b);
-                for (u, v) in a.iter_mut().zip(b.iter()) { *u = k::silu(*u) * v; }
+                for b in 0..nb {
+                    let g0 = b * 2 * FFN;
+                    let a = unsafe { go.slice(g0 + r.start..g0 + r.end) };
+                    let c = unsafe { go.slice(g0 + FFN + r.start..g0 + FFN + r.end) };
+                    let hb = &h[b * DIM..(b + 1) * DIM];
+                    l.w1.matvec(DIM, r.clone(), hb, a);
+                    l.w3.matvec(DIM, r.clone(), hb, c);
+                    for (u, v) in a.iter_mut().zip(c.iter()) { *u = k::silu(*u) * v; }
+                }
             });
         }
         {
             let xo = SyncPtr::new(x);
-            let g = &g[..FFN];
+            let g = &s.g;
             pool.run_rows(DIM, chunk_rows(FFN), |r| {
                 let mut tmp = [0f32; DIM];
                 let tmp = &mut tmp[..r.len()];
-                l.w2.matvec(FFN, r.clone(), g, tmp);
-                let xs = unsafe { xo.slice(r) };
-                for (a, b) in xs.iter_mut().zip(tmp.iter()) { *a += b; }
+                for b in 0..nb {
+                    l.w2.matvec(FFN, r.clone(), &g[b * 2 * FFN..b * 2 * FFN + FFN], tmp);
+                    let xs = unsafe { xo.slice(b * DIM + r.start..b * DIM + r.end) };
+                    for (a, v) in xs.iter_mut().zip(tmp.iter()) { *a += v; }
+                }
             });
         }
     }
 
-    /// Semantic logits [4096 semantic tokens, EOS] from a normalised hidden state.
+    /// Semantic logits [4096 semantic tokens, EOS] from `nb` normalised hidden states.
     fn semantic_logits(&self, pool: &Pool, hn: &[f32], out: &mut [f32]) {
+        let nb = hn.len() / DIM;
+        let n = SEM_N + 1;
         let o = SyncPtr::new(out);
-        pool.run_rows(SEM_N + 1, chunk_rows(DIM), |r| {
-            k::matvec_bf16(self.sem_head, DIM, r.clone(), hn, unsafe { o.slice(r) });
+        pool.run_rows(n, chunk_rows(DIM), |r| {
+            for b in 0..nb {
+                k::matvec_bf16(self.sem_head, DIM, r.clone(), &hn[b * DIM..(b + 1) * DIM], unsafe { o.slice(b * n + r.start..b * n + r.end) });
+            }
         });
     }
 
-    /// Feeds one column at the next position; returns semantic logits and the fast-AR input.
-    pub fn step(&mut self, pool: &Pool, col: &Column, logits: &mut [f32], fast_in: &mut [f32]) {
-        let mut x = [0f32; DIM];
-        self.embed(col, &mut x);
-        let p = self.pos;
-        let (mut h, mut qkv, mut att, mut g) = (std::mem::take(&mut self.h), std::mem::take(&mut self.qkv), std::mem::take(&mut self.att), std::mem::take(&mut self.g));
-        for (l, kv) in self.slow.iter().zip(self.slow_kv.iter_mut()) {
-            Self::layer_step(pool, l, kv, &self.rope_slow, p, &mut x, &mut h, &mut qkv, &mut att, &mut g);
+    /// Feeds one column to each sequence at its next position; writes each sequence's semantic
+    /// logits (SEM_N + 1 each) and fast-AR input (DIM each).
+    pub fn step_batch(&self, pool: &Pool, seqs: &mut [&mut Seq], cols: &[Column], logits: &mut [f32], fast_in: &mut [f32]) {
+        let nb = seqs.len();
+        let mut x = vec![0f32; nb * DIM];
+        for b in 0..nb {
+            self.embed(&cols[b], &mut x[b * DIM..(b + 1) * DIM]);
         }
-        self.pos += 1;
-        k::rmsnorm(&x, &self.norm, EPS, fast_in);
-        self.semantic_logits(pool, fast_in, logits);
-        (self.h, self.qkv, self.att, self.g) = (h, qkv, att, g);
+        let ps: Vec<usize> = seqs.iter().map(|s| s.pos).collect();
+        let mut s = Scratch::new(nb);
+        for li in 0..self.slow.len() {
+            let mut kvs: Vec<&mut Kv> = seqs.iter_mut().map(|q| &mut q.slow_kv[li]).collect();
+            Self::layer_batch(pool, &self.slow[li], &mut kvs, &self.rope_slow, &ps, &mut x, &mut s, false);
+        }
+        for (b, q) in seqs.iter_mut().enumerate() {
+            q.pos += 1;
+            k::rmsnorm(&x[b * DIM..(b + 1) * DIM], &self.norm, EPS, &mut fast_in[b * DIM..(b + 1) * DIM]);
+        }
+        self.semantic_logits(pool, &fast_in[..nb * DIM], logits);
+    }
+
+    /// Fast transformer step at codebook position `p` (0..10) for each sequence (inputs DIM each);
+    /// writes CB logits per sequence when p > 0.
+    pub fn fast_step_batch(&self, pool: &Pool, seqs: &mut [&mut Seq], x_in: &[f32], p: usize, logits: Option<&mut [f32]>) {
+        let nb = seqs.len();
+        let mut x = x_in[..nb * DIM].to_vec();
+        let ps = vec![p; nb];
+        let mut s = Scratch::new(nb);
+        let last = self.fast.len() - 1;
+        for li in 0..self.fast.len() {
+            let mut kvs: Vec<&mut Kv> = seqs.iter_mut().map(|q| &mut q.fast_kv[li]).collect();
+            Self::layer_batch(pool, &self.fast[li], &mut kvs, &self.rope_fast, &ps, &mut x, &mut s, p == 0 && li == last && logits.is_none());
+        }
+        if let Some(out) = logits {
+            for b in 0..nb {
+                k::rmsnorm(&x[b * DIM..(b + 1) * DIM], &self.fast_norm, EPS, &mut s.h[b * DIM..(b + 1) * DIM]);
+            }
+            let o = SyncPtr::new(out);
+            let h = &s.h;
+            let fo = &self.fast_out;
+            pool.run_rows(CB, chunk_rows(DIM), |r| {
+                for b in 0..nb {
+                    fo.matvec(DIM, r.clone(), &h[b * DIM..(b + 1) * DIM], unsafe { o.slice(b * CB + r.start..b * CB + r.end) });
+                }
+            });
+        }
+    }
+
+    /// Single-stream API over the model's own sequence.
+    pub fn step(&mut self, pool: &Pool, col: &Column, logits: &mut [f32], fast_in: &mut [f32]) {
+        let mut seq = std::mem::replace(&mut self.seq, Seq { slow_kv: Vec::new(), fast_kv: Vec::new(), pos: 0 });
+        self.step_batch(pool, &mut [&mut seq], std::slice::from_ref(col), logits, fast_in);
+        self.seq = seq;
+    }
+
+    pub fn prefill(&mut self, pool: &Pool, cols: &[Column], logits: &mut [f32], fast_in: &mut [f32]) {
+        let mut seq = std::mem::replace(&mut self.seq, Seq { slow_kv: Vec::new(), fast_kv: Vec::new(), pos: 0 });
+        self.prefill_seq(pool, &mut seq, cols, logits, fast_in);
+        self.seq = seq;
+    }
+
+    pub fn fast_step(&mut self, pool: &Pool, x_in: &[f32], p: usize, logits: Option<&mut [f32]>) {
+        let mut seq = std::mem::replace(&mut self.seq, Seq { slow_kv: Vec::new(), fast_kv: Vec::new(), pos: 0 });
+        self.fast_step_batch(pool, &mut [&mut seq], x_in, p, logits);
+        self.seq = seq;
     }
 
     /// Batched prompt pass (weights widened to f32 per thread slice, products by gemm).
-    pub fn prefill(&mut self, pool: &Pool, cols: &[Column], logits: &mut [f32], fast_in: &mut [f32]) {
+    pub fn prefill_seq(&self, pool: &Pool, seq: &mut Seq, cols: &[Column], logits: &mut [f32], fast_in: &mut [f32]) {
         let t_len = cols.len();
-        let p0 = self.pos;
+        let p0 = seq.pos;
         let mut x = vec![0f32; t_len * DIM];
         for (i, c) in cols.iter().enumerate() {
             self.embed(c, &mut x[i * DIM..(i + 1) * DIM]);
@@ -355,7 +457,7 @@ impl<'a> Model<'a> {
                 k::rmsnorm(&x[i * DIM..(i + 1) * DIM], &l.attn_norm, EPS, &mut hbuf[i * DIM..(i + 1) * DIM]);
             }
             proj(pool, &l.wqkv, DIM, QKV, &hbuf, t_len, &mut qkv, QKV, 0, false);
-            let kv = &mut self.slow_kv[li];
+            let kv = &mut seq.slow_kv[li];
             for i in 0..t_len {
                 let row = &mut qkv[i * QKV..(i + 1) * QKV];
                 if let Some(b) = &l.bqkv { for (v, bb) in row.iter_mut().zip(b) { *v += bb; } }
@@ -418,30 +520,9 @@ impl<'a> Model<'a> {
                 });
             }
         }
-        self.pos += t_len;
+        seq.pos += t_len;
         k::rmsnorm(&x[(t_len - 1) * DIM..], &self.norm, EPS, fast_in);
         self.semantic_logits(pool, fast_in, logits);
-    }
-
-    /// Fast transformer step at codebook position `p` (0..10); returns logits when p > 0.
-    pub fn fast_step(&mut self, pool: &Pool, x_in: &[f32], p: usize, logits: Option<&mut [f32]>) {
-        let mut x = [0f32; DIM];
-        x.copy_from_slice(x_in);
-        let (mut h, mut qkv, mut att, mut g) = (std::mem::take(&mut self.h), std::mem::take(&mut self.qkv), std::mem::take(&mut self.att), std::mem::take(&mut self.g));
-        let last = self.fast.len() - 1;
-        for (i, (l, kv)) in self.fast.iter().zip(self.fast_kv.iter_mut()).enumerate() {
-            Self::layer_step_ex(pool, l, kv, &self.rope_fast, p, &mut x, &mut h, &mut qkv, &mut att, &mut g, p == 0 && i == last && logits.is_none());
-        }
-        if let Some(out) = logits {
-            k::rmsnorm(&x, &self.fast_norm, EPS, &mut h);
-            let o = SyncPtr::new(out);
-            let h = &h;
-            let fo = &self.fast_out;
-            pool.run_rows(CB, chunk_rows(DIM), |r| {
-                fo.matvec(DIM, r.clone(), h, unsafe { o.slice(r) });
-            });
-        }
-        (self.h, self.qkv, self.att, self.g) = (h, qkv, att, g);
     }
 
     pub fn fast_embed(&self, code: usize, out: &mut [f32]) {

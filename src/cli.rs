@@ -34,6 +34,7 @@ SPEAK OPTIONS
   --max-chars N           longest text chunk per generation, default 300
   --threads N             default: all CPUs (or TTE_THREADS)
   --codec-threads N       of those, how many decode audio alongside generation (default half; 0 = in turn)
+  --batch N               long text: chunks generated together in one pass over the weights (default 4)
   --quiet                 no progress on stderr
 
 Long text is split at sentence boundaries; every chunk after the first reuses the first chunk's
@@ -53,6 +54,7 @@ pub struct Opts {
     max_chars: usize,
     threads: Option<usize>,
     codec_threads: Option<usize>,
+    batch: usize,
     quiet: bool,
     keep_source: bool,
     text_flag: Option<String>,
@@ -62,7 +64,7 @@ fn parse(args: &[String]) -> Res<Opts> {
     use lexopt::prelude::*;
     let mut o = Opts {
         text: vec![], file: None, out: "speech.wav".into(), voice: None, voice_text: None, seed: None,
-        sampling: Sampling::default(), fast: false, bits: 16, max_chars: 300, threads: None, codec_threads: None, quiet: false, keep_source: false, text_flag: None,
+        sampling: Sampling::default(), fast: false, bits: 16, max_chars: 300, threads: None, codec_threads: None, batch: 4, quiet: false, keep_source: false, text_flag: None,
     };
     let mut p = lexopt::Parser::from_args(args.iter().cloned());
     let e = |e: lexopt::Error| e.to_string();
@@ -93,6 +95,7 @@ fn parse(args: &[String]) -> Res<Opts> {
             Long("max-chars") => o.max_chars = p.value().map_err(e)?.parse::<usize>().map_err(e)?.max(20),
             Long("threads") => o.threads = Some(p.value().map_err(e)?.parse().map_err(e)?),
             Long("codec-threads") => o.codec_threads = Some(p.value().map_err(e)?.parse().map_err(e)?),
+            Long("batch") => o.batch = p.value().map_err(e)?.parse::<usize>().map_err(e)?.clamp(1, 16),
             Long("quiet") | Short('q') => o.quiet = true,
             Long("keep-source") => o.keep_source = true,
             Value(v) => o.text.push(v.string().map_err(e)?),
@@ -254,7 +257,7 @@ pub struct SpeakResult {
 
 /// Tensors the language model reads (by precision); the text-embedding table and the codebook
 /// embedding table are read row by row and left to demand paging.
-fn ar_tensor(n: &str, fast: bool) -> bool {
+pub(crate) fn ar_tensor(n: &str, fast: bool) -> bool {
     if n.starts_with("codec.") || n == "embeddings.weight" || n == "codebook_embeddings.weight" {
         return false;
     }
@@ -294,13 +297,18 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
     let trace = std::env::var_os("TTE_TRACE").is_some();
     let lap = |what: &str| if trace { eprintln!("[{:7.1} ms] {what}", t_start.elapsed().as_secs_f64() * 1e3) };
     let dir = model_dir()?;
-    let store = Store::open(&dir.join("model.tte"))?;
+    let mut store = Store::open(&dir.join("model.tte"))?;
     let total = threads(o.threads);
+    if std::env::var_os("TTE_HUGEPAGES").is_some() {
+        let n = store.make_resident(&Pool::new(total), |n| ar_tensor(n, o.fast))?;
+        lap(&format!("resident {} MB", n >> 20));
+    }
+    let store = store;
+    let pin = std::env::var_os("TTE_PIN").is_some();
     let codec_threads = o.codec_threads.unwrap_or(if total >= 4 { total / 2 } else { 0 }).min(total.saturating_sub(1));
     let seed = o.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7) % 1_000_000_000);
-    let mut rng = Rng::new(seed);
     let quiet = o.quiet;
-    let mut model = Model::load(&store, o.fast)?;
+    let model = Model::load(&store, o.fast)?;
     let codec = Codec::load(&store)?;
 
     // setup on all threads: tokenizer parse || weight prefault, then voice encoding
@@ -343,7 +351,7 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
 
     let pieces = crate::text::chunks(text, o.max_chars);
     let ar_threads = total - codec_threads;
-    let pool_ar = Pool::new(ar_threads);
+    let pool_ar = Pool::new_at(ar_threads, pin.then_some(0));
     let mut total_frames = 0usize;
     let mut gen_ms = 0f64;
     let mut unfinished = 0;
@@ -357,7 +365,7 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
         let worker = if codec_threads > 0 {
             let sink = sink_slot.take().unwrap();
             Some(s.spawn(move || -> Res<CodecOut> {
-            let pool_c = Pool::new(codec_threads);
+            let pool_c = Pool::new_at(codec_threads, pin.then_some(ar_threads));
             let mut dec = codec_ref.decoder();
             let mut st = CodecOut { sink, codec_ms: 0.0, first_audio_ms: None };
             while let Ok(mut batch) = rx.recv() {
@@ -389,40 +397,77 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
                 }
             }
         };
-        for (ci, piece) in pieces.iter().enumerate() {
-            let reference = voice.as_ref().map(|v| (v.text.as_str(), v.frames.as_slice()));
-            let prompt = tok.prompt(piece, reference)?;
-            let budget = MAX_SEQ.saturating_sub(prompt.len());
-            if budget < 16 {
-                return Err(format!("chunk {} is too long for the model context with this voice; lower --max-chars or use a shorter reference", ci + 1));
+        // Chunks are generated `batch` at a time in lockstep (one weight pass serves all of them)
+        // and their audio is emitted in order: the head chunk streams, later ones wait in `held`.
+        let n = pieces.len();
+        let mut held: Vec<Vec<Frame>> = vec![Vec::new(); n];
+        let mut done = vec![false; n];
+        let mut next = 0usize;
+        let mut pending: Vec<Frame> = Vec::new();
+        let chunk_seed = |ci: usize| seed.wrapping_add((ci as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut run = |ids: std::ops::Range<usize>, voice: Option<&Voice>, inline: &mut Option<(crate::codec::Decoder, CodecOut)>| -> Res<Vec<(Vec<Frame>, bool)>> {
+            let mut jobs = Vec::new();
+            for ci in ids.clone() {
+                let reference = voice.map(|v| (v.text.as_str(), v.frames.as_slice()));
+                let prompt = tok.prompt(&pieces[ci], reference)?;
+                let budget = MAX_SEQ.saturating_sub(prompt.len());
+                if budget < 16 {
+                    return Err(format!("chunk {} is too long for the model context with this voice; lower --max-chars or use a shorter reference", ci + 1));
+                }
+                let max_frames = budget.min(64 + 25 * tok.count(&pieces[ci]));
+                jobs.push(generate::Job { prompt, max_frames, rng: Rng::new(chunk_seed(ci)) });
             }
-            let max_frames = budget.min(64 + 25 * tok.count(piece));
-            let mut pending: Vec<Frame> = Vec::new();
             let mut err: Option<String> = None;
             let t0 = Instant::now();
             let mut send_ms = 0f64; // frame delivery (inline decoding, or waiting on a full codec queue)
-            let (frames, st) = generate::generate(&mut model, &pool_ar, &prompt, max_frames, &o.sampling, &mut rng, |f| {
-                pending.push(*f);
-                if pending.len() >= STREAM {
-                    let tc = Instant::now();
-                    if let Err(e) = send(std::mem::take(&mut pending), &mut inline) { err = Some(e); return false; }
-                    send_ms += tc.elapsed().as_secs_f64() * 1e3;
+            let mut deliver = |frames: Vec<Frame>, inline: &mut Option<(crate::codec::Decoder, CodecOut)>| -> bool {
+                let tc = Instant::now();
+                let r = send(frames, inline);
+                send_ms += tc.elapsed().as_secs_f64() * 1e3;
+                if let Err(e) = r { err = Some(e); false } else { true }
+            };
+            let (res, _) = generate::generate_many(&model, &pool_ar, jobs, o.batch, &o.sampling, |j, ev| {
+                let ci = ids.start + j;
+                match ev {
+                    generate::Event::Frame(f) if ci == next => {
+                        pending.push(*f);
+                        if pending.len() >= STREAM { return deliver(std::mem::take(&mut pending), inline); }
+                    }
+                    generate::Event::Frame(f) => held[ci].push(*f),
+                    generate::Event::Done { finished } => {
+                        done[ci] = true;
+                        if !finished { unfinished += 1; }
+                        // the head chunk ended: release the chunks after it that are ready
+                        while next < n && done[next] {
+                            next += 1;
+                            if next < n { pending.append(&mut held[next]); }
+                        }
+                        if !pending.is_empty() { return deliver(std::mem::take(&mut pending), inline); }
+                    }
                 }
                 true
             })?;
             if let Some(e) = err { return Err(e); }
             gen_ms += t0.elapsed().as_secs_f64() * 1e3 - send_ms;
-            send(std::mem::take(&mut pending), &mut inline)?;
-            if !st.finished { unfinished += 1; }
-            total_frames += frames.len();
-            if !quiet {
-                eprintln!("  chunk {}/{}: {} frames ({:.1}s audio){}", ci + 1, pieces.len(), frames.len(), frames.len() as f64 * 2048.0 / 44100.0, if st.finished { "" } else { " [hit the length cap]" });
+            for (j, (frames, finished)) in res.iter().enumerate() {
+                total_frames += frames.len();
+                if !quiet {
+                    eprintln!("  chunk {}/{}: {} frames ({:.1}s audio){}", ids.start + j + 1, n, frames.len(), frames.len() as f64 * 2048.0 / 44100.0, if *finished { "" } else { " [hit the length cap]" });
+                }
             }
-            // later chunks speak with the first chunk's voice
-            if !user_voice && ci == 0 && pieces.len() > 1 && frames.len() <= 600 && st.finished {
-                voice = Some(Voice { text: piece.clone(), frames });
+            Ok(res)
+        };
+        let mut first = 0;
+        if !user_voice && n > 1 {
+            // later chunks speak with the first chunk's voice, so it is generated on its own first
+            let mut r = run(0..1, None, &mut inline)?;
+            let (frames, finished) = r.pop().unwrap();
+            if frames.len() <= 600 && finished {
+                voice = Some(Voice { text: pieces[0].clone(), frames });
             }
+            first = 1;
         }
+        run(first..n, voice.as_ref(), &mut inline)?;
         drop(tx);
         match worker {
             Some(h) => h.join().map_err(|_| "codec thread panicked".to_string())?,

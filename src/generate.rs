@@ -3,7 +3,7 @@
 //! temperature; repetition-aware sampling (RAS) re-draws a semantic token seen in the last 10
 //! with top-p 0.9 / temperature 1.0; the fast transformer samples codebooks 1..9 per frame.
 
-use crate::model::{Column, Model, CB, DIM, EOS_TOKEN, NCB, SEM_BEGIN_TOKEN, SEM_N};
+use crate::model::{Column, Model, Seq, CB, DIM, EOS_TOKEN, MAX_SEQ, NCB, SEM_BEGIN_TOKEN, SEM_N};
 use crate::pool::Pool;
 use crate::store::Res;
 
@@ -115,7 +115,190 @@ pub struct Stats {
     pub finished: bool,
 }
 
-/// Generates frames after `prompt`. `on_frame` sees each new frame; returning false stops early.
+/// One utterance to generate.
+pub struct Job {
+    pub prompt: Vec<Column>,
+    pub max_frames: usize,
+    pub rng: Rng,
+}
+
+/// What `generate_many` reports, in order: each frame of a job, then the job's end.
+pub enum Event<'a> {
+    Frame(&'a Frame),
+    /// finished = the model ended the utterance (EOS) rather than hitting max_frames
+    Done { finished: bool },
+}
+
+struct Live {
+    job: usize,
+    seq: Seq,
+    logits: Vec<f32>,
+    fast_in: Vec<f32>,
+    previous: Option<[u32; RAS_WINDOW]>,
+    frames: Vec<Frame>,
+    max: usize,
+    rng: Rng,
+    semantic: u32,
+}
+
+/// Generates `jobs` with up to `batch` of them in lockstep: one pass over the weights per step
+/// serves every active sequence (decode is memory-bound, so this is close to free), and a job
+/// that ends hands its slot to the next. A prompt prefix shared by all jobs (e.g. a reference
+/// voice) is computed once. `on_event(job, event)` returning false stops everything.
+/// Returns each job's frames and whether it finished, plus totals.
+pub fn generate_many(
+    model: &Model,
+    pool: &Pool,
+    jobs: Vec<Job>,
+    batch: usize,
+    s: &Sampling,
+    mut on_event: impl FnMut(usize, Event) -> bool,
+) -> Res<(Vec<(Vec<Frame>, bool)>, Stats)> {
+    for j in &jobs {
+        if j.prompt.is_empty() || j.prompt.len() >= MAX_SEQ {
+            return Err(format!("prompt has {} positions; the model's limit is {}", j.prompt.len(), MAX_SEQ));
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let mut prefill_ms = 0f64;
+    // longest prefix every prompt shares, leaving at least one position per job to prefill
+    let shared = if jobs.len() > 1 {
+        let first = &jobs[0].prompt;
+        let lcp = jobs[1..].iter().map(|j| first.iter().zip(&j.prompt).take_while(|(a, b)| a == b).count()).min().unwrap_or(0);
+        lcp.min(jobs.iter().map(|j| j.prompt.len() - 1).min().unwrap_or(0))
+    } else {
+        0
+    };
+    let base = if shared >= 16 {
+        let tp = std::time::Instant::now();
+        let mut b = Seq::new(shared);
+        let (mut l, mut f) = (vec![0f32; SEM_N + 1], vec![0f32; DIM]);
+        model.prefill_seq(pool, &mut b, &jobs[0].prompt[..shared], &mut l, &mut f);
+        prefill_ms += tp.elapsed().as_secs_f64() * 1e3;
+        Some(b)
+    } else {
+        None
+    };
+    let mut results: Vec<(Vec<Frame>, bool)> = jobs.iter().map(|_| (Vec::new(), false)).collect();
+    let mut pending = jobs.into_iter().enumerate();
+    let mut live: Vec<Live> = Vec::new();
+    let mut total_frames = 0usize;
+    let batch = batch.max(1);
+    let mut cbl = Vec::new();
+    loop {
+        // fill free slots
+        while live.len() < batch {
+            let Some((i, j)) = pending.next() else { break };
+            let tp = std::time::Instant::now();
+            let max = j.max_frames.min(MAX_SEQ - j.prompt.len());
+            let mut seq = Seq::new(j.prompt.len() + max);
+            let from = match &base {
+                Some(b) => { seq.copy_prefix(b, shared); shared }
+                None => 0,
+            };
+            let (mut logits, mut fast_in) = (vec![0f32; SEM_N + 1], vec![0f32; DIM]);
+            model.prefill_seq(pool, &mut seq, &j.prompt[from..], &mut logits, &mut fast_in);
+            prefill_ms += tp.elapsed().as_secs_f64() * 1e3;
+            live.push(Live { job: i, seq, logits, fast_in, previous: None, frames: Vec::new(), max, rng: j.rng, semantic: 0 });
+        }
+        if live.is_empty() {
+            break;
+        }
+        // semantic token per sequence; finished sequences leave
+        let mut k = 0;
+        while k < live.len() {
+            let l = &mut live[k];
+            let semantic = if l.frames.len() >= l.max {
+                None
+            } else {
+                let t = if s.greedy {
+                    sem_token(argmax(&l.logits))
+                } else {
+                    let normal = sem_token(draw(&l.logits, s.top_k, s.top_p, s.temperature, &mut l.rng));
+                    let high = sem_token(draw(&l.logits, s.top_k, RAS_TOP_P, RAS_TEMP, &mut l.rng));
+                    match &l.previous {
+                        Some(prev) if normal != EOS_TOKEN && prev.contains(&normal) => high,
+                        _ => normal,
+                    }
+                };
+                l.previous = Some(match l.previous {
+                    None => [0; RAS_WINDOW],
+                    Some(mut p) => { p.rotate_left(1); p[RAS_WINDOW - 1] = t; p }
+                });
+                Some(t)
+            };
+            match semantic {
+                Some(t) if t != EOS_TOKEN => { l.semantic = t; k += 1; }
+                end => {
+                    let l = live.remove(k);
+                    let finished = end.is_some();
+                    let job = l.job;
+                    results[job] = (l.frames, finished);
+                    if !on_event(job, Event::Done { finished }) {
+                        return Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms, finished: false }));
+                    }
+                }
+            }
+        }
+        let nb = live.len();
+        if nb == 0 {
+            continue;
+        }
+        // fast transformer: position 0 primes with the slow hidden state, then codebooks 1..9
+        let mut frames = vec![[0u16; NCB]; nb];
+        let mut xs = vec![0f32; nb * DIM];
+        for (b, l) in live.iter().enumerate() {
+            frames[b][0] = (l.semantic - SEM_BEGIN_TOKEN).min(CB as u32 - 1) as u16;
+            xs[b * DIM..(b + 1) * DIM].copy_from_slice(&l.fast_in);
+        }
+        cbl.resize(nb * CB, 0f32);
+        {
+            let mut seqs: Vec<&mut Seq> = live.iter_mut().map(|l| &mut l.seq).collect();
+            model.fast_step_batch(pool, &mut seqs, &xs, 0, None);
+        }
+        for p in 1..NCB {
+            for b in 0..nb {
+                model.fast_embed(frames[b][p - 1] as usize, &mut xs[b * DIM..(b + 1) * DIM]);
+            }
+            {
+                let mut seqs: Vec<&mut Seq> = live.iter_mut().map(|l| &mut l.seq).collect();
+                model.fast_step_batch(pool, &mut seqs, &xs, p, Some(&mut cbl));
+            }
+            for (b, l) in live.iter_mut().enumerate() {
+                let lg = &cbl[b * CB..(b + 1) * CB];
+                frames[b][p] = (if s.greedy { argmax(lg) } else { draw(lg, s.top_k, s.top_p, s.temperature, &mut l.rng) }) as u16;
+            }
+        }
+        let mut cols = vec![[0u32; NCB + 1]; nb];
+        for (b, l) in live.iter_mut().enumerate() {
+            l.frames.push(frames[b]);
+            total_frames += 1;
+            if !on_event(l.job, Event::Frame(&frames[b])) {
+                return Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms, finished: false }));
+            }
+            cols[b][0] = l.semantic;
+            for i in 0..NCB {
+                cols[b][i + 1] = frames[b][i] as u32;
+            }
+        }
+        // the slow transformer consumes the frames
+        let mut logits = vec![0f32; nb * (SEM_N + 1)];
+        let mut fast_in = vec![0f32; nb * DIM];
+        {
+            let mut seqs: Vec<&mut Seq> = live.iter_mut().map(|l| &mut l.seq).collect();
+            model.step_batch(pool, &mut seqs, &cols, &mut logits, &mut fast_in);
+        }
+        for (b, l) in live.iter_mut().enumerate() {
+            l.logits.copy_from_slice(&logits[b * (SEM_N + 1)..(b + 1) * (SEM_N + 1)]);
+            l.fast_in.copy_from_slice(&fast_in[b * DIM..(b + 1) * DIM]);
+        }
+    }
+    let all_done = results.iter().all(|r| r.1);
+    Ok((results, Stats { prefill_ms, frames: total_frames, decode_ms: t0.elapsed().as_secs_f64() * 1e3 - prefill_ms, finished: all_done }))
+}
+
+/// Generates frames after `prompt` (a single job). `on_frame` sees each new frame; returning
+/// false stops early.
 pub fn generate(
     model: &mut Model,
     pool: &Pool,
@@ -125,68 +308,10 @@ pub fn generate(
     rng: &mut Rng,
     mut on_frame: impl FnMut(&Frame) -> bool,
 ) -> Res<(Vec<Frame>, Stats)> {
-    if prompt.len() >= crate::model::MAX_SEQ {
-        return Err(format!("prompt has {} positions; the model's limit is {}", prompt.len(), crate::model::MAX_SEQ));
-    }
-    let max_frames = max_frames.min(crate::model::MAX_SEQ - prompt.len());
-    model.reset(prompt.len() + max_frames);
-    let mut logits = vec![0f32; SEM_N + 1];
-    let mut fast_in = vec![0f32; DIM];
-    let mut cb_logits = vec![0f32; CB];
-    let mut emb = vec![0f32; DIM];
-    let t0 = std::time::Instant::now();
-    model.prefill(pool, prompt, &mut logits, &mut fast_in);
-    let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let t1 = std::time::Instant::now();
-    let mut frames = Vec::new();
-    let mut previous: Option<[u32; RAS_WINDOW]> = None;
-    let mut finished = false;
-    for _ in 0..max_frames {
-        let semantic = if s.greedy {
-            sem_token(argmax(&logits))
-        } else {
-            let normal = sem_token(draw(&logits, s.top_k, s.top_p, s.temperature, rng));
-            let high = sem_token(draw(&logits, s.top_k, RAS_TOP_P, RAS_TEMP, rng));
-            match &previous {
-                Some(prev) if normal != EOS_TOKEN && prev.contains(&normal) => high,
-                _ => normal,
-            }
-        };
-        previous = Some(match previous {
-            None => [0; RAS_WINDOW],
-            Some(mut p) => {
-                p.rotate_left(1);
-                p[RAS_WINDOW - 1] = semantic;
-                p
-            }
-        });
-        if semantic == EOS_TOKEN {
-            finished = true;
-            break;
-        }
-        // fast transformer: position 0 primes with the slow hidden state, then codebooks 1..9
-        let mut frame = [0u16; NCB];
-        frame[0] = (semantic - SEM_BEGIN_TOKEN).min(CB as u32 - 1) as u16;
-        model.fast_step(pool, &fast_in, 0, None);
-        for p in 1..NCB {
-            model.fast_embed(frame[p - 1] as usize, &mut emb);
-            model.fast_step(pool, &emb, p, Some(&mut cb_logits));
-            let c = if s.greedy { argmax(&cb_logits) } else { draw(&cb_logits, s.top_k, s.top_p, s.temperature, rng) };
-            frame[p] = c as u16;
-        }
-        frames.push(frame);
-        if !on_frame(&frame) {
-            break;
-        }
-        let mut col: Column = [0; NCB + 1];
-        col[0] = semantic;
-        for i in 0..NCB {
-            col[i + 1] = frame[i] as u32;
-        }
-        model.step(pool, &col, &mut logits, &mut fast_in);
-    }
-    let n = frames.len();
-    Ok((frames, Stats { prefill_ms, frames: n, decode_ms: t1.elapsed().as_secs_f64() * 1e3, finished }))
+    let job = Job { prompt: prompt.to_vec(), max_frames, rng: std::mem::replace(rng, Rng::new(0)) };
+    let (mut r, st) = generate_many(model, pool, vec![job], 1, s, |_, e| match e { Event::Frame(f) => on_frame(f), Event::Done { .. } => true })?;
+    let (frames, finished) = r.pop().unwrap();
+    Ok((frames, Stats { finished, ..st }))
 }
 
 // ------------------------------------------------------------------ prompts

@@ -38,9 +38,33 @@ struct Slot {
 const SPIN: u32 = 1 << 14;
 const YIELD: u32 = 1 << 12;
 
+/// Pins the calling thread to the `i`-th CPU this process may run on (Linux; no-op elsewhere).
+fn pin(i: Option<usize>) {
+    #[cfg(target_os = "linux")]
+    if let Some(i) = i {
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 { return; }
+            let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect();
+            if cpus.is_empty() { return; }
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpus[i % cpus.len()], &mut one);
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &one);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = i;
+}
+
 impl Pool {
     pub fn new(n: usize) -> Pool {
+        Self::new_at(n, None)
+    }
+
+    /// With `first_cpu`, thread t (the caller is thread 0) is pinned to allowed CPU first_cpu + t.
+    pub fn new_at(n: usize, first_cpu: Option<usize>) -> Pool {
         let n = n.max(1);
+        pin(first_cpu);
         let shared = Arc::new(Shared {
             job: std::cell::UnsafeCell::new(None),
             epoch: AtomicUsize::new(0),
@@ -56,7 +80,7 @@ impl Pool {
                 let s = shared.clone();
                 std::thread::Builder::new()
                     .name(format!("tte-{tid}"))
-                    .spawn(move || worker(s, tid))
+                    .spawn(move || { pin(first_cpu.map(|c| c + tid)); worker(s, tid) })
                     .expect("spawn worker")
             })
             .collect();
