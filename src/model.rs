@@ -79,7 +79,7 @@ impl<'a> Layer<'a> {
         let (w1, w3) = (Mat::load(s, &format!("{p}.feed_forward.w1.weight"), q8)?, Mat::load(s, &format!("{p}.feed_forward.w3.weight"), q8)?);
         // the gate and up projections share one prepared input
         if matches!(w1, Mat::Q8(..)) != matches!(w3, Mat::Q8(..)) {
-            return Err(format!("{p}: w1 and w3 are stored in different precisions; re-run tts-engine fetch"));
+            return Err(format!("{p}: w1 and w3 are stored in different precisions; move model.tte aside and run tts-engine fetch again"));
         }
         Ok(Layer {
             wqkv: Mat::load(s, &format!("{p}.attention.wqkv.weight"), q8)?,

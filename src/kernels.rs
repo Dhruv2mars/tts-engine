@@ -205,7 +205,7 @@ pub unsafe fn matvec_bf16_n(w: &[u16], cols: usize, rows: std::ops::Range<usize>
     let n = rows.len();
     match isa() {
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx512 => {
+        Isa::Avx512 if cols % 32 == 0 => {
             let mut b0 = 0;
             while b0 < nb {
                 let k = (nb - b0).min(8);
@@ -213,8 +213,10 @@ pub unsafe fn matvec_bf16_n(w: &[u16], cols: usize, rows: std::ops::Range<usize>
                 b0 += k;
             }
         }
+        // (also AVX-512 for widths that are not a multiple of 32; both read the same layout)
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => {
+        Isa::Avx2 | Isa::Avx512 => {
+            assert!(cols % 16 == 0, "bf16 matvec width {cols} is not a multiple of 16");
             let mut b0 = 0;
             while b0 < nb {
                 let k = (nb - b0).min(4);
@@ -627,15 +629,17 @@ mod tests {
         }
         assert_eq!(f32_to_bf16(1.0), 0x3f80);
         // multi-vector kernels: 1..9 vectors, a row range not starting at 0, strided output
-        for &(rows, cols) in &[(11usize, 896usize), (6, 4864)] {
+        // 48 columns: not a multiple of 32 (AVX-512 falls back to the 16-wide kernel); bf16 only
+        for &(rows, cols) in &[(11usize, 896usize), (6, 4864), (5, 48)] {
             let wf: Vec<f32> = (0..rows * cols).map(|_| lcg(&mut seed)).collect();
             let wb: Vec<u16> = wf.iter().map(|&v| f32_to_bf16(v)).collect();
-            let (q, s) = quantize_q8(&wf, cols);
+            let (q, s) = if cols % Q8_GROUP == 0 { quantize_q8(&wf, cols) } else { (Vec::new(), Vec::new()) };
             let g = cols / Q8_GROUP;
             for nb in 1..=9 {
                 let xs: Vec<f32> = (0..nb * cols).map(|_| lcg(&mut seed)).collect();
                 let (r0, r1, os) = (1, rows, rows + 3);
                 for q8 in [false, true] {
+                    if q8 && q.is_empty() { continue; }
                     let mut xp = Vec::new();
                     prep(prep_kind(q8), &xs, cols, &mut xp);
                     let mut out = vec![0f32; nb * os];
