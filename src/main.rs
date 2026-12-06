@@ -5,8 +5,10 @@ mod generate;
 mod kernels;
 mod model;
 mod pool;
+mod serve;
 mod store;
 mod text;
+mod update;
 mod wav;
 
 use std::path::{Path, PathBuf};
@@ -85,6 +87,9 @@ fn dev_bench(args: &[String]) -> Res<()> {
 fn run() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    if matches!(cmd, "speak" | "say" | "voice" | "fetch" | "info" | "bench") {
+        update::before_command();
+    }
     match cmd {
         "convert" => {
             let src = PathBuf::from(args.get(1).ok_or("convert <hf_snapshot_dir> <out.tte> [--q8] [--no-encoder]")?);
@@ -100,7 +105,13 @@ fn run() -> Res<()> {
         "dev-bench" => dev_bench(&args[1..]),
         "dev-prompt" => dev_prompt(&args[1..]),
         "dev-parity-codec" => codec::dev_parity(&args[1..]),
-        "speak" | "say" => cli::speak_cmd(&args[1..]),
+        "speak" | "say" => serve::speak(&args[1..]).unwrap_or_else(|| cli::speak_cmd(&args[1..])),
+        "serve" => serve::serve(),
+        "stop" => {
+            println!("{}", serde_json::json!({"ok": true, "stopped": serve::stop()}));
+            Ok(())
+        }
+        "update" => update::update_cmd(),
         "voice" => cli::voice_cmd(&args[1..]),
         "fetch" => cli::fetch_cmd(&args[1..]),
         "info" => cli::info_cmd(),

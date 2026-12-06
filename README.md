@@ -76,6 +76,20 @@ Each run prints one JSON line, e.g.
 
 `tts-engine info` prints paths, the CPU kernel in use and the thread count; `tts-engine bench` times a fixed text.
 
+**Background engine.** `speak` runs in a background `tts-engine serve` process that it starts on first use. The process
+keeps the model mapped and the codec and tokenizer ready, so later requests skip setup, and it exits after 15 minutes
+without a request, which frees all its memory (`TTE_IDLE_MINUTES` changes that; `tts-engine stop` exits it now).
+Requests run one at a time. Each one gets the caller's stdin, stdout, stderr and working directory, so output,
+streaming, progress and exit codes are the same as a plain run. A new version or different `TTE_*` settings start a
+fresh engine. `TTE_SERVE=0` runs each request in its own process, which frees its memory as soon as it ends.
+
+**Updates.** Installed binaries update themselves. Before `speak`, `voice`, `fetch`, `info` or `bench` runs (at most
+once a minute), the CLI reads the published version from Hugging Face (GitHub Releases as a fallback). When a newer
+version exists, it downloads that release's binary for this machine, checks its SHA-256 against the release's
+`SHA256SUMS` and that it runs, puts it in place, and runs the same command with it. Offline or failed checks never
+stop a command. `TTE_NO_UPDATE=1` turns this off, and `tts-engine update` checks now. Builds from source do not update
+themselves.
+
 Environment switches, for tuning and comparisons (the defaults are the measured best):
 
 | variable | effect |
@@ -85,6 +99,9 @@ Environment switches, for tuning and comparisons (the defaults are the measured 
 | `TTE_WINOGRAD=0` | direct 7-tap codec convolutions instead of Winograd F(4,7) (slower, ~150 MB less memory) |
 | `TTE_HUGEPAGES=1` | copy the generation weights into a 2 MiB-aligned, transparent-huge-page mapping (Linux) |
 | `TTE_PIN=1` | pin each generation and codec thread to its own CPU (Linux) |
+| `TTE_SERVE=0` | no background engine: every `speak` loads the model in its own process |
+| `TTE_IDLE_MINUTES=N` | minutes without a request before the background engine exits (default 15) |
+| `TTE_NO_UPDATE=1` | no self-update |
 
 Languages (from the model card): Chinese, Cantonese, English, Japanese, Korean, German, French, Spanish, Italian,
 Russian, Portuguese, Dutch, Polish, Arabic, Finnish, Hindi, Indonesian, Malay, Norwegian, Swedish, Thai, Turkish,
@@ -101,7 +118,8 @@ Vietnamese. Quality varies by language; see the model card's evaluation.
 | codec | causal decoder (window-128 transformer, ConvNeXt upsampling, snake-activated conv-transpose blocks), streamed in 8-frame batches with exact state carry-over; 2048 samples per frame at 44.1 kHz |
 
 Code: `src/model.rs` (DualAR), `src/generate.rs` (prompts, sampling, batched generation), `src/codec/` (codec), `src/kernels.rs` (SIMD),
-`src/pool.rs` (threads), `src/store.rs` (model file, converter, torch checkpoint reader), `src/cli.rs`.
+`src/pool.rs` (threads), `src/store.rs` (model file, converter, torch checkpoint reader), `src/cli.rs`, `src/serve.rs` (background
+engine), `src/update.rs` (self-update).
 
 ## Quality and performance evidence
 

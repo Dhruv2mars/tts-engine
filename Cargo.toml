@@ -1,6 +1,6 @@
 [package]
 name = "tts-engine"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Fast, memory-lean CPU text-to-speech CLI for Audio8-TTS-Realistic-Air"
 license = "Apache-2.0"
@@ -22,6 +22,8 @@ lexopt = "0.3"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 
 [profile.release]
 opt-level = 3

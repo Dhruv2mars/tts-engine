@@ -68,3 +68,18 @@ Done = measured gains on both machines, parity checks unchanged (logits/greedy, 
   within noise of generic (story RTF 0.97-1.05), so one generic binary; defaults give story RTF 0.99 and 1.05 (two runs), short 1.15
 - [x] Release v0.2.0 (GitHub Release + Hugging Face), installed on the EPYC with the one-liner (tts-engine 0.2.0, AVX-512, bench RTF 1.21, default-settings story RTF 1.19)
 - Ideas: avx512_bf16 dot products (vdpbf16ps) for generation, bf16 codec GEMMs, CPU-tier builds picked by install.sh
+
+**Background engine + self-update (6 Dec, owner):** keep the model loaded between requests and unload it after 15 min
+without one; the CLI updates itself to the latest release before it runs. Done = repeated `speak` calls served by one
+resident process that exits after the idle time, with the same output as a plain run, and an older installed binary
+replacing itself from a published release and finishing the command, on macOS and Linux.
+
+- [x] `tts-engine serve` (started by `speak`): caller's stdio + cwd passed over a Unix socket, idle exit
+  (TTE_IDLE_MINUTES, default 15), `stop`, restart on another build or TTE_* settings, cancel when the caller goes away
+- [x] Self-update (release builds only, TTE_SELF_UPDATE at build time): VERSION from HF then GitHub, SHA256SUMS-checked
+  archive, `--version` check, rename over the binary, re-run the command; at most one check a minute; TTE_NO_UPDATE=1
+- [x] CI: release binaries built with TTE_SELF_UPDATE, VERSION in the release
+- [x] Proof: macOS: daemon audio bit-identical to in-process (same seed), stdin, stdout stream, errors, concurrency,
+  cancel, stop, idle exit; 0.2.99 -> 0.3.0 update from a local release server, bad checksum and offline leave the
+  binary alone. Linux (debian:12 container, aarch64): same daemon checks, update + engine restart
+- [ ] Trail reviewed (sol-loop) and merged; v0.3.0 released; Madhav reinstalls once with the one-liner (0.2.0 has no updater)

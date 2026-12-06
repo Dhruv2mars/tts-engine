@@ -19,6 +19,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   COPYFILE_DISABLE: 1   # no macOS xattr headers in the tarballs
+  TTE_SELF_UPDATE: 1    # build: published binaries update themselves (src/update.rs)
+  TTE_NO_UPDATE: 1      # run: but not while CI tests them
 
 jobs:
   build:
@@ -114,7 +116,7 @@ jobs:
       - name: install.sh in a bare ${{ matrix.image }} container
         if: ${{ matrix.image }}
         run: |
-          docker run --rm -v "$PWD:/src:ro" ${{ matrix.image }} sh -euc '
+          docker run --rm -e TTE_NO_UPDATE=1 -v "$PWD:/src:ro" ${{ matrix.image }} sh -euc '
             if [ -f /etc/alpine-release ]; then apk add --no-cache curl >/dev/null; else apt-get update -qq && apt-get install -y -qq curl >/dev/null; fi
             useradd -m u 2>/dev/null || adduser -D u
             su u -c "cd && TTS_ENGINE_BASE_URL=file:///src/dist sh /src/install.sh && ~/.local/bin/tts-engine --version && ~/.local/bin/tts-engine info"'
@@ -145,6 +147,7 @@ jobs:
           [ "$TAG" = "$want" ] || { echo "tag $TAG does not match Cargo.toml version $want"; exit 1; }
           git archive --format=tar.gz -o dist/tts-engine-src.tar.gz HEAD
           cp install.sh dist/
+          echo "$TAG" > dist/VERSION   # what installed binaries check to update themselves
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "tts-engine $TAG" \
             --notes "Install: \`curl -fsSL https://huggingface.co/Dhruv2mars/tts-engine/resolve/main/install.sh | sh\` (see README)."

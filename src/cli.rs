@@ -20,6 +20,8 @@ USAGE
   tts-engine fetch [--keep-source]                     download (2.6 GB, sha256-checked) and convert the model
   tts-engine info                                      paths, CPU features, threads
   tts-engine bench                                     speed + memory on a fixed text
+  tts-engine stop                                      unload the model now (see BACKGROUND ENGINE)
+  tts-engine update                                    install the newest release now
 
 SPEAK OPTIONS
   -o, --out PATH          output WAV (default speech.wav; '-' streams WAV to stdout)
@@ -39,7 +41,16 @@ SPEAK OPTIONS
 
 Long text is split at sentence boundaries; every chunk after the first reuses the first chunk's
 voice (or your --voice), so one run keeps one voice. The result is a JSON line on stdout
-(on stderr when the audio goes to stdout).";
+(on stderr when the audio goes to stdout).
+
+BACKGROUND ENGINE
+  speak runs in a background process that keeps the model loaded, so later requests start faster.
+  It exits, freeing the memory, after TTE_IDLE_MINUTES (default 15) without a request.
+  TTE_SERVE=0 runs each request in its own process instead.
+
+UPDATES
+  Before each command (at most once a minute) the CLI installs a newer release if one is published,
+  then runs the command with it. TTE_NO_UPDATE=1 turns this off.";
 
 pub struct Opts {
     text: Vec<String>,
@@ -235,6 +246,25 @@ pub fn info_cmd() -> Res<()> {
 }
 
 pub fn speak_cmd(args: &[String]) -> Res<()> {
+    speak_with(args, None)
+}
+
+/// What the background engine keeps loaded between requests (the model file itself stays mapped).
+pub struct Warm<'a> {
+    pub codec: Codec<'a>,
+    pub tok: Text,
+}
+
+impl<'a> Warm<'a> {
+    pub fn load(store: &'a Store) -> Res<Warm<'a>> {
+        let codec = Codec::load(store)?;
+        codec.warm();
+        Ok(Warm { codec, tok: Text::load(&model_dir()?.join("tokenizer.json"))? })
+    }
+}
+
+/// `speak`, in this process or (with `engine`) in the background engine with its loaded model.
+pub fn speak_with(args: &[String], engine: Option<(&Store, &Warm)>) -> Res<()> {
     let o = parse(args)?;
     let mut text = o.text.join(" ");
     if let Some(t) = &o.text_flag {
@@ -247,7 +277,7 @@ pub fn speak_cmd(args: &[String]) -> Res<()> {
         std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
     }
     if text.trim().is_empty() { return Err("the text is empty".into()); }
-    run_speak(&o, &text, None).map(|_| ())
+    run_speak(&o, &text, None, engine).map(|_| ())
 }
 
 pub struct SpeakResult {
@@ -292,30 +322,44 @@ struct CodecOut {
     first_audio_ms: Option<f64>,
 }
 
-pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<SpeakResult> {
+pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>, engine: Option<(&Store, &Warm)>) -> Res<SpeakResult> {
     let t_start = Instant::now();
     let trace = std::env::var_os("TTE_TRACE").is_some();
     let lap = |what: &str| if trace { eprintln!("[{:7.1} ms] {what}", t_start.elapsed().as_secs_f64() * 1e3) };
     let dir = model_dir()?;
-    let mut store = Store::open(&dir.join("model.tte"))?;
     let total = threads(o.threads);
-    if std::env::var_os("TTE_HUGEPAGES").is_some() {
-        let n = store.make_resident(&Pool::new(total), |n| ar_tensor(n, o.fast))?;
-        lap(&format!("resident {} MB", n >> 20));
-    }
-    let store = store;
+    let mut own_store = None;
+    let store: &Store = match engine {
+        Some((s, _)) => s,
+        None => {
+            let mut store = Store::open(&dir.join("model.tte"))?;
+            if std::env::var_os("TTE_HUGEPAGES").is_some() {
+                let n = store.make_resident(&Pool::new(total), |n| ar_tensor(n, o.fast))?;
+                lap(&format!("resident {} MB", n >> 20));
+            }
+            own_store.insert(store)
+        }
+    };
     let pin = std::env::var_os("TTE_PIN").is_some();
     let codec_threads = o.codec_threads.unwrap_or(if total >= 4 { total / 2 } else { 0 }).min(total.saturating_sub(1));
     let seed = o.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7) % 1_000_000_000);
     let quiet = o.quiet;
-    let model = Model::load(&store, o.fast)?;
-    let codec = Codec::load(&store)?;
+    let model = Model::load(store, o.fast)?;
+    let own_codec;
+    let codec: &Codec = match engine {
+        Some((_, w)) => &w.codec,
+        None => { own_codec = Codec::load(store)?; &own_codec }
+    };
 
     // setup on all threads: tokenizer parse || weight prefault, then voice encoding
-    let (tok, mut voice) = {
+    let (own_tok, mut voice) = {
         let pool = Pool::new(total);
         let (tok, voice) = std::thread::scope(|s| -> Res<_> {
-            let th = s.spawn(|| { codec.warm(); Text::load(&dir.join("tokenizer.json")) });
+            let th = s.spawn(|| -> Res<Option<Text>> {
+                if engine.is_some() { return Ok(None); } // loaded already
+                codec.warm();
+                Text::load(&dir.join("tokenizer.json")).map(Some)
+            });
             // (7-tap codec convs run from their Winograd transform; their own weights stay unread)
             store.prefault(&pool, |n| ar_tensor(n, o.fast) || (codec_decode_tensor(n) && !store.meta_of(n).is_ok_and(|m| crate::codec::wino_shape(&m.shape, 1))));
             lap("prefault");
@@ -327,7 +371,7 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
                         let p = PathBuf::from(v);
                         if !p.exists() { return Err(format!("--voice {v}: no saved voice or file with that name")); }
                         let t = o.voice_text.as_deref().ok_or("--voice with an audio file needs --voice-text (the exact transcript)")?;
-                        Some(encode_voice(&codec, &pool, &p, t)?)
+                        Some(encode_voice(codec, &pool, &p, t)?)
                     }
                 };
                 lap("voice");
@@ -338,6 +382,7 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
         })?;
         (tok, voice)
     };
+    let Some(tok) = own_tok.as_ref().or(engine.map(|e| &e.1.tok)) else { unreachable!() };
     let user_voice = voice.is_some();
 
     let to_stdout = out_override.is_none() && o.out == "-";
@@ -361,7 +406,7 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
 
     // the codec runs on its own thread group, overlapping generation (or inline when codec_threads == 0)
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Frame>>(16); // backpressure when the codec falls behind
-    let codec_ref = &codec;
+    let codec_ref = codec;
     let out: CodecOut = std::thread::scope(|s| -> Res<CodecOut> {
         let mut sink_slot = Some(sink);
         let worker = if codec_threads > 0 {
@@ -387,11 +432,12 @@ pub fn run_speak(o: &Opts, text: &str, out_override: Option<&Path>) -> Res<Speak
         let mut inline = sink_slot.take().map(|sink| (codec.decoder(), CodecOut { sink, codec_ms: 0.0, first_audio_ms: None }));
         let send = |batch: Vec<Frame>, inline: &mut Option<(crate::codec::Decoder, CodecOut)>| -> Res<()> {
             if batch.is_empty() { return Ok(()); }
+            if crate::serve::caller_gone() { return Err("stopped: the caller went away".into()); }
             match inline {
                 None => tx.send(batch).map_err(|_| "codec thread stopped".to_string()),
                 Some((dec, st)) => {
                     let tc = Instant::now();
-                    let pcm = dec.push(&codec, &pool_ar, &batch);
+                    let pcm = dec.push(codec, &pool_ar, &batch);
                     st.codec_ms += tc.elapsed().as_secs_f64() * 1e3;
                     st.sink.write(&pcm)?;
                     st.first_audio_ms.get_or_insert(t_start.elapsed().as_secs_f64() * 1e3);
@@ -501,7 +547,7 @@ pub fn bench_cmd(args: &[String]) -> Res<()> {
     o.quiet = true;
     let text = "The quick brown fox jumps over the lazy dog. It was a bright, cold day in April, and the clocks were striking thirteen.";
     let out = crate::fetch::home().join(format!("bench-{}.wav", std::process::id()));
-    let r = run_speak(&o, text, Some(&out));
+    let r = run_speak(&o, text, Some(&out), None);
     let _ = std::fs::remove_file(&out);
     let r = r?;
     eprintln!("bench: {:.2}s audio in {:.2}s (RTF {:.3})", r.audio_s, r.wall_s, r.wall_s / r.audio_s);
